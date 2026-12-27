@@ -1,0 +1,328 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { calculate } from '../web/engine.js';
+import { estimateFill, robustPrice, salesTaxRate } from '../web/rules.js';
+
+// ---- 测试用的合成数据与辅助函数 -----------------------------------------------------
+
+const TRIT = 2; // 最基础的矿物
+const DATACORE_A = 5;
+const DATACORE_B = 6;
+
+const item = (id, extra = {}) => ({ id, en: `Item ${id}`, zh: `物品 ${id}`, cls: 'other', tradable: true, cat: 7, grp: 1, recipes: [], ...extra });
+const manufacture = (mats, extra = {}) => ({ k: 'manufacture', bp: 9000, out: 1, time: 600, mats, skills: [], maxRuns: 100, tech: 1, bpo: true, ...extra });
+const reaction = (mats, extra = {}) => ({ k: 'reaction', bp: 8000, out: 200, time: 10800, mats, skills: [], maxRuns: 1000, tech: 0, bpo: true, ...extra });
+
+/** prices: id -> { sell, buy, sellVol?, buyVol?, sellWavg?, buyWavg? } */
+function run({ nodes, prices, adjusted = {}, settings, decisions, reprocess, structures, rigs, decryptors }) {
+  return calculate({
+    productId: settings.productId,
+    nodes,
+    reprocess: reprocess ?? { sources: {}, entries: {} },
+    structures: structures ?? [],
+    rigs: rigs ?? [],
+    filters: {},
+    decryptors: decryptors ?? [],
+    priceOf: (id, side) => prices[id]?.[side] ?? null,
+    fillPriceOf: (id, side, qty) => estimateFill(prices[id], side, qty),
+    robustPriceOf: (id, side) => robustPrice(prices[id], side),
+    volumeOf: (id, side) => prices[id]?.[side === 'sell' ? 'sellVol' : 'buyVol'] ?? null,
+    adjustedOf: (id) => adjusted[id] ?? null,
+    settings,
+    decisions,
+  });
+}
+
+const TAX = salesTaxRate({ accounting: 5 });
+const NET = (price) => price * (1 - TAX); // 立即出售的净收入
+const near = (actual, expected, tolerance = 1e-6) => assert.ok(Math.abs(actual - expected) <= tolerance * Math.max(1, Math.abs(expected)), `${actual} ≈ ${expected}`);
+
+/** 一个最简单的成品：100 个物品 2 制造 1 个成品。 */
+const SIMPLE = {
+  nodes: { 1: item(1, { recipes: [manufacture([[TRIT, 100]])] }), 2: item(TRIT) },
+  prices: { 1: { sell: 20, buy: 18 }, 2: { sell: 10, buy: 8 } },
+  adjusted: { 2: 10 },
+};
+
+test('购买中间品：成本 = 材料（含 ME 取整）+ 安装费，利润 = 净售价 − 成本', () => {
+  const result = run({ ...SIMPLE, settings: { productId: 1, qty: 1, mode: 'buy' } });
+  const s = result.summary;
+  // ME 10：1 个 run 需要 max(1, ceil(100 × 0.9)) = 90 个，每个 10
+  assert.equal(result.root.children[0].qty, 90);
+  assert.equal(result.root.children[0].kind, 'buy');
+  near(result.root.detail.fee, 1000 * (0.0025 + 0.04)); // EIV 按 ME0 的 100 个算
+  near(s.breakdown.purchases, 900);
+  near(s.totalCost, 900 + 42.5);
+  near(s.sale.net, 20 * (1 - 0.015 - TAX));
+  near(s.profit, s.sale.net - s.totalCost);
+});
+
+test('星系成本指数、建筑加成、改装件、安等都会反映到材料用量与安装费上', () => {
+  const structures = [{ id: 35825, en: 'Raitaru', zh: '', mods: [
+    { a: 'manufacturing', x: 'material', v: 0.99, f: null },
+    { a: 'manufacturing', x: 'time', v: 0.85, f: null },
+    { a: 'manufacturing', x: 'cost', v: 0.97, f: null },
+  ] }];
+  const rigs = [{ id: 1, tier: 2, size: 'M', mods: [{ a: 'manufacturing', x: 'material', v: -2.4, f: null }, { a: 'manufacturing', x: 'time', v: -24, f: null }] }];
+  const result = run({
+    ...SIMPLE,
+    structures,
+    rigs,
+    settings: { productId: 1, qty: 1, mode: 'buy', facility: { id: 35825, rig: 2, security: 'ls', tax: 0.0025, alpha: false }, costIndex: { manufacturing: 0.1, reaction: 0, invention: 0, copying: 0 } },
+  });
+  // 低安改装件 ×1.9：材料乘数 0.9 × 0.99 × (1 − 0.024 × 1.9)
+  near(result.root.detail.materialMultiplier, 0.9 * 0.99 * (1 - 0.024 * 1.9));
+  assert.equal(result.root.children[0].qty, Math.ceil(100 * 0.9 * 0.99 * (1 - 0.024 * 1.9) - 1e-9));
+  near(result.root.detail.fee, 1000 * (0.1 * 0.97 + 0.0025 + 0.04));
+  // 时间：TE 20% × 建筑 0.85 × 改装件 (1 − 0.24 × 1.9) × 工业理论 / 高级工业理论
+  near(result.root.detail.timeSec, 600 * 0.8 * 0.85 * (1 - 0.24 * 1.9) * 0.8 * 0.85);
+  // Alpha 克隆多交 0.25%
+  const alpha = run({ ...SIMPLE, settings: { productId: 1, qty: 1, mode: 'buy', facility: { alpha: true } } });
+  near(alpha.root.detail.fee, 1000 * (0.0025 + 0.04 + 0.0025));
+});
+
+test('按比例折算：中间产物需要多少算多少，不产生余量，单件成本与产量无关', () => {
+  // 成品需要 1 个中间产物；中间产物 1 run 产出 200 个，每 run 用 100 个物品 2
+  const nodes = {
+    1: item(1, { recipes: [manufacture([[3, 1]])] }),
+    3: item(3, { recipes: [manufacture([[TRIT, 100]], { out: 200 })] }),
+    2: item(TRIT),
+  };
+  const prices = { 1: { sell: 5000, buy: 4500 }, 3: { sell: 10, buy: 8 }, 2: { sell: 10, buy: 8 } };
+  const one = run({ nodes, prices, adjusted: { 2: 10 }, settings: { productId: 1, qty: 1, mode: 'make' } });
+  const many = run({ nodes, prices, adjusted: { 2: 10 }, settings: { productId: 1, qty: 1000, mode: 'make' } });
+  const intermediate = one.root.children[0];
+  assert.equal(intermediate.kind, 'make');
+  assert.equal(intermediate.detail.scaled, true);
+  assert.equal(intermediate.detail.runs, 1 / 200); // 0.005 run
+  assert.equal(intermediate.children[0].qty, 0.005 * 100 * 0.9); // 0.45 个物品 2
+  near(intermediate.detail.fee, (0.005 * 1000) * 0.0425);
+  near(one.summary.unitCost, many.summary.unitCost); // 与产量无关
+  // 中间产物 0.45 × 10 + 安装费 0.2125 = 4.7125；成品安装费 = 10 × 4.25% = 0.425
+  near(one.summary.unitCost, 4.7125 + 0.425);
+  assert.equal(one.summary.breakdown.credits, 0);
+
+  // 按整批计算：中间产物跑满 1 run，多出来的 199 个按买一价抵扣
+  const exact = run({ nodes, prices, adjusted: { 2: 10 }, settings: { productId: 1, qty: 1, mode: 'make', batchMode: 'exact' } });
+  const batch = exact.root.children[0];
+  assert.equal(batch.detail.scaled, false);
+  assert.equal(batch.detail.runs, 1);
+  assert.equal(batch.children[0].qty, 90);
+  near(batch.detail.surplusCredit, 199 * NET(8));
+  // 关掉余量抵扣后，整批的成本全部由这 1 个成品承担
+  const noCredit = run({ nodes, prices, adjusted: { 2: 10 }, settings: { productId: 1, qty: 1, mode: 'make', batchMode: 'exact', creditSurplus: false } });
+  near(noCredit.root.children[0].cost, 90 * 10 + 1000 * 0.0425);
+});
+
+test('余量按 5% 分位买价估值，而不是被一两单位的高价买单抬高', () => {
+  // 成品 1 run 产出 100 个，只做 1 个：99 个余量
+  const nodes = { 1: item(1, { recipes: [manufacture([[TRIT, 100]], { out: 100 })] }), 2: item(TRIT) };
+  const prices = { 1: { sell: 50, buy: 45, buyP95: 30, buyVol: 1e6 }, 2: { sell: 0.01, buy: 0.01 } };
+  const result = run({ nodes, prices, adjusted: { 2: 0.01 }, settings: { productId: 1, qty: 1, mode: 'make', saleMode: 'instant' } });
+  near(result.root.detail.surplusCredit, 99 * NET(30));
+  near(result.summary.sale.unit, 45); // 只卖 1 个，按最高买价
+});
+
+test('成品立即出售：数量超过买方挂单量时，按加权均价估计', () => {
+  const nodes = { 1: item(1, { recipes: [manufacture([[TRIT, 1]], { out: 1 })] }), 2: item(TRIT) };
+  const prices = { 1: { sell: 50, buy: 45, buyVol: 1000, buyWavg: 20 }, 2: { sell: 1, buy: 1 } };
+  const result = run({ nodes, prices, adjusted: { 2: 1 }, settings: { productId: 1, qty: 1000, mode: 'make', saleMode: 'instant' } });
+  near(result.summary.sale.unit, 20); // 1000 个正好是全部买方挂单量：按加权均价
+});
+
+test('T2：发明成本摊到每个 run，单个任务不超过一张蓝图副本的 run 数', () => {
+  const inv = { from: 10, runs: 10, prob: 0.34, t: 7800, m: [[DATACORE_A, 1], [DATACORE_B, 1]], s: [], t1: { p: 11, m: [[TRIT, 100]] } };
+  const nodes = { 1: item(1, { recipes: [manufacture([[TRIT, 1000]], { tech: 2, bpo: false, inv })] }), 2: item(TRIT), 5: item(DATACORE_A), 6: item(DATACORE_B) };
+  const prices = { 1: { sell: 5e6, buy: 4.8e6 }, 2: { sell: 10, buy: 8 }, 5: { sell: 100000, buy: 90000 }, 6: { sell: 50000, buy: 45000 } };
+  const result = run({ nodes, prices, adjusted: { 2: 10 }, settings: { productId: 1, qty: 25, mode: 'buy' } });
+  const root = result.root;
+  assert.equal(root.detail.runs, 25);
+  assert.equal(root.detail.jobs, 3); // 10 + 10 + 5
+  assert.equal(root.detail.me, 2);
+  assert.equal(root.children[0].qty, 25 * 980); // ME 2：每个 run ceil(1000 × 0.98) = 980
+  const bpc = root.detail.bpc;
+  const probability = 0.34 * (1 + 10 / 30 + 5 / 40);
+  const attempts = 1 / probability;
+  near(bpc.probability, probability);
+  near(bpc.copyFee, 0.02 * 1000 * 0.0425);
+  near(bpc.inventionFee, 0.02 * 10 * (1000 * 10) * 0.0425);
+  near(bpc.perRun, (bpc.copyFee + bpc.inventionFee + attempts * 150000) / 10);
+  near(bpc.total, bpc.perRun * 25);
+  near(result.summary.breakdown.bpc, bpc.total);
+  // 数据核心进入采购清单
+  const datacores = result.purchases.filter((p) => p.cls === 'datacore');
+  assert.equal(datacores.length, 2);
+  near(datacores[0].qty + datacores[1].qty, 2 * attempts * 25);
+  // 已有蓝图时不计发明成本
+  const free = run({ nodes, prices, adjusted: { 2: 10 }, settings: { productId: 1, qty: 25, mode: 'buy', bpcSource: 'free' } });
+  assert.equal(free.summary.breakdown.bpc, 0);
+  assert.equal(free.root.detail.jobs, 3);
+});
+
+test('工艺树里有环时不会死循环：环里的物品改为购买', () => {
+  const nodes = {
+    1: item(1, { recipes: [manufacture([[2, 1]])] }),
+    2: item(2, { recipes: [manufacture([[3, 1]])] }),
+    3: item(3, { recipes: [manufacture([[2, 1], [TRIT, 5]])] }),
+    4: item(TRIT),
+  };
+  const prices = { 1: { sell: 1000, buy: 900 }, 2: { sell: 100, buy: 90 }, 3: { sell: 50, buy: 40 }, 4: { sell: 10, buy: 8 } };
+  const result = run({ nodes, prices, adjusted: { 2: 100, 3: 50, 4: 10 }, settings: { productId: 1, qty: 1, mode: 'make' } });
+  // 成品 → 物品 2 → 物品 3 →（物品 2 在环里）购买
+  assert.equal(result.root.children[0].id, 2);
+  assert.equal(result.root.children[0].kind, 'make');
+  const inner = result.root.children[0].children[0];
+  assert.equal(inner.id, 3);
+  assert.equal(inner.children[0].id, 2);
+  assert.equal(inner.children[0].kind, 'buy');
+});
+
+test('矿物类产物：整类选择购买或提炼，自动择优时比较总成本', () => {
+  // 矿物 20 可由矿石 21 提炼：100 单位一批，毛产出 400 个。默认技能全 V，提炼率 69.575%，每批出 278 个
+  const PER_BATCH = 278;
+  const reprocess = {
+    sources: { 20: [21] },
+    entries: { 21: { b: 100, k: 'ore', sk: 1, m: [[20, 400]], n: 'Ore', z: '矿石' } },
+  };
+  const nodes = { 1: item(1, { recipes: [manufacture([[20, 100]])] }), 20: item(20, { cls: 'mineral' }), 21: item(21, { cls: 'ore' }) };
+  const expensiveOre = { 1: { sell: 100, buy: 90 }, 20: { sell: 1, buy: 0.9 }, 21: { sell: 5, buy: 4.5 } }; // 一批 500 ISK，摊到每个矿物约 1.8
+  const cheapOre = { 1: { sell: 100, buy: 90 }, 20: { sell: 1, buy: 0.9 }, 21: { sell: 0.2, buy: 0.18 } }; // 一批 20 ISK，摊到每个矿物约 0.07
+  const exact = { batchMode: 'exact' };
+
+  const buy = run({ nodes, prices: expensiveOre, adjusted: { 20: 1 }, reprocess, settings: { productId: 1, qty: 1, mode: 'buy', refineSource: { ore: 'buy' } } });
+  assert.equal(buy.root.children[0].kind, 'buy');
+  assert.equal(buy.refinePlans.ore.informational, true); // 仍然给出参考方案
+  assert.equal(buy.refinePlans.ore.cheaper, false);
+  assert.equal(buy.summary.breakdown.refine, 0);
+  assert.deepEqual(buy.purchases.map((p) => p.id), [20]);
+
+  const refine = run({ nodes, prices: expensiveOre, adjusted: { 20: 1 }, reprocess, settings: { productId: 1, qty: 1, mode: 'buy', refineSource: { ore: 'refine' }, ...exact } });
+  assert.equal(refine.root.children[0].kind, 'refine');
+  assert.equal(refine.root.children[0].viaFamily, true);
+  assert.equal(refine.refinePlans.ore.informational, false);
+  // 按整批计算：需要 90 个矿物，一批出 278 个；盈余 188 个按买一价抵扣
+  assert.equal(refine.refinePlans.ore.materials[0].batches, 1);
+  near(refine.refinePlans.ore.oreCost, 500);
+  near(refine.refinePlans.ore.netCost, 500 - (PER_BATCH - 90) * NET(0.9));
+  near(refine.summary.breakdown.refine, refine.refinePlans.ore.netCost);
+  assert.deepEqual(refine.purchases.map((p) => [p.id, p.qty, p.cls]), [[21, 100, 'ore']]);
+
+  const autoExpensive = run({ nodes, prices: expensiveOre, adjusted: { 20: 1 }, reprocess, settings: { productId: 1, qty: 1, mode: 'buy', refineSource: { ore: 'auto' } } });
+  assert.equal(autoExpensive.root.children[0].kind, 'buy');
+  const autoCheap = run({ nodes, prices: cheapOre, adjusted: { 20: 1 }, reprocess, settings: { productId: 1, qty: 1, mode: 'buy', refineSource: { ore: 'auto' } } });
+  assert.equal(autoCheap.root.children[0].kind, 'refine');
+  assert.equal(autoCheap.refinePlans.ore.cheaper, true);
+});
+
+test('矿物按比例折算的提炼成本与整批提炼的成本口径一致', () => {
+  const reprocess = { sources: { 20: [21] }, entries: { 21: { b: 100, k: 'ore', m: [[20, 400]], n: 'Ore', z: '' } } };
+  const nodes = { 1: item(1, { recipes: [manufacture([[20, 100]])] }), 20: item(20, { cls: 'mineral' }), 21: item(21, { cls: 'ore' }) };
+  const prices = { 1: { sell: 100, buy: 90 }, 20: { sell: 1, buy: 0.9 }, 21: { sell: 1, buy: 0.9 } };
+  const scaled = run({ nodes, prices, adjusted: { 20: 1 }, reprocess, settings: { productId: 1, qty: 1, mode: 'buy', refineSource: { ore: 'refine' } } });
+  // 90 个矿物 = 90 / 278 批 ≈ 32.37 单位矿石，每个 1 ISK；按比例折算时没有盈余可抵扣
+  near(scaled.summary.breakdown.refine, (90 / 278) * 100);
+  assert.deepEqual(scaled.purchases.map((p) => p.id), [21]);
+  near(scaled.purchases[0].qty, 90 / 278 * 100);
+  const exact = run({ nodes, prices, adjusted: { 20: 1 }, reprocess, settings: { productId: 1, qty: 1, mode: 'buy', refineSource: { ore: 'refine' }, batchMode: 'exact' } });
+  near(exact.summary.breakdown.refine, 100 - 188 * NET(0.9));
+});
+
+test('行星开发：一路做到行星原料，原料按一级行星产物的市价折算', () => {
+  // P2 ← 40 P1-a + 40 P1-b；P1 ← 3000 P0
+  const nodes = {
+    1: item(1, { recipes: [manufacture([[40, 1]])] }),
+    40: item(40, { cls: 'pi2', recipes: [{ k: 'pi', sid: 1, out: 5, time: 3600, mats: [[41, 40], [42, 40]], skills: [], maxRuns: Infinity, tech: 0, bpo: false }] }),
+    41: item(41, { cls: 'pi1', recipes: [{ k: 'pi', sid: 2, out: 20, time: 1800, mats: [[51, 3000]], skills: [], maxRuns: Infinity, tech: 0, bpo: false }] }),
+    42: item(42, { cls: 'pi1', recipes: [{ k: 'pi', sid: 3, out: 20, time: 1800, mats: [[52, 3000]], skills: [], maxRuns: Infinity, tech: 0, bpo: false }] }),
+    51: item(51, { cls: 'pi0', tradable: false }),
+    52: item(52, { cls: 'pi0', tradable: false }),
+  };
+  const prices = { 1: { sell: 1000, buy: 900 }, 40: { sell: 400, buy: 380 }, 41: { sell: 300, buy: 280 }, 42: { sell: 600, buy: 560 } };
+  const result = run({ nodes, prices, adjusted: { 40: 400 }, settings: { productId: 1, qty: 1, mode: 'make' } });
+  // P2 0.2 个周期 → 每种 P1 需要 8 个；P1 每个 0.05 个周期 → 每个 P1 用 150 个行星原料
+  const p2 = result.root.children[0];
+  const [a, b] = p2.children;
+  assert.equal(a.qty, 8);
+  assert.equal(a.children[0].qty, 8 * 150);
+  near(a.unitCost, 300); // 每个 P1 = 150 个行星原料 × (P1 市价 / 150)，正好等于它的市价
+  near(b.unitCost, 600);
+  near(result.summary.breakdown.purchases, 8 * 300 + 8 * 600);
+  // 关税：P2 每周期 7200 × 5 + 400 × 80 = 68000；每个 P1 每周期 400 × 20（行星原料不缴税）
+  const taxed = run({ nodes, prices, adjusted: { 40: 400 }, settings: { productId: 1, qty: 1, mode: 'make', pi: { p0Mode: 'market', p0Price: 0, taxRate: 0.1 } } });
+  near(taxed.summary.breakdown.piTax, 0.1 * (0.2 * 68000 + 2 * 0.4 * 8000));
+});
+
+test('只对最终选定的工艺树提示“没有市场价格”，备选方案里的缺价不算', () => {
+  // 成品可以从物品 3 制造，也可以直接买；物品 3 没有市价，但既然选了购买就不该提示
+  const nodes = { 1: item(1, { recipes: [manufacture([[3, 1]])] }), 3: item(3) };
+  const prices = { 1: { sell: 100, buy: 90 } };
+  const buy = run({ nodes, prices, adjusted: { 3: 0 }, settings: { productId: 1, qty: 1, mode: 'buy' }, decisions: { 1: { kind: 'buy' } } });
+  assert.deepEqual(buy.missing, []);
+  assert.equal(buy.root.kind, 'buy'); // 成品被指定为“购买”时，根节点也照此显示
+  near(buy.summary.totalCost, 100);
+  const make = run({ nodes, prices, adjusted: { 3: 0 }, settings: { productId: 1, qty: 1, mode: 'buy' } });
+  assert.deepEqual(make.missing, [3]);
+  assert.equal(make.root.children[0].kind, 'none');
+});
+
+test('成本构成各项之和等于总成本', () => {
+  const inv = { from: 10, runs: 10, prob: 0.34, t: 7800, m: [[DATACORE_A, 1]], s: [], t1: null };
+  const reprocess = { sources: { 20: [21] }, entries: { 21: { b: 100, k: 'ore', m: [[20, 400]], n: 'Ore', z: '' } } };
+  const nodes = {
+    1: item(1, { recipes: [manufacture([[3, 2], [20, 50]], { tech: 2, bpo: false, inv })] }),
+    3: item(3, { recipes: [reaction([[20, 100], [4, 5]])] }),
+    4: item(4),
+    20: item(20, { cls: 'mineral' }),
+    21: item(21, { cls: 'ore' }),
+    5: item(DATACORE_A),
+  };
+  const prices = { 1: { sell: 50000, buy: 47000 }, 3: { sell: 900, buy: 850 }, 4: { sell: 30, buy: 28 }, 20: { sell: 1, buy: 0.9 }, 21: { sell: 0.15, buy: 0.14 }, 5: { sell: 90000, buy: 85000 } };
+  const settings = { productId: 1, qty: 7, mode: 'auto', refineSource: { ore: 'auto' }, costIndex: { manufacturing: 0.02, reaction: 0.01, invention: 0.03, copying: 0.01 } };
+  const result = run({ nodes, prices, adjusted: { 3: 900, 4: 30, 20: 1, 5: 90000 }, reprocess, settings });
+  const b = result.summary.breakdown;
+  near(result.summary.totalCost, b.purchases + b.refine + b.fees + b.bpc + b.piTax - b.credits);
+  // 反应的安装费用反应的成本指数；反应配方 ME 0
+  const reactor = result.root.children.find((c) => c.id === 3);
+  assert.equal(reactor.k, 'reaction');
+  near(reactor.detail.fee, reactor.detail.runs * (100 * 1 + 5 * 30) * (0.01 * 1 + 0.0025 + 0.04));
+  assert.equal(reactor.detail.me, 0);
+});
+
+test('“未精炼中间物”路线默认不自动选用，手动指定后才使用', () => {
+  // 目标产物 30：直接反应（贵），或先做出未精炼的 31 再提炼（便宜）。31 提炼出 30 × 73 和副产品 32 × 173
+  const reprocess = { sources: { 30: [31] }, entries: { 31: { b: 1, k: 'unrefined', m: [[30, 73], [32, 173]], n: 'Unrefined', z: '' } } };
+  const nodes = {
+    1: item(1, { recipes: [manufacture([[30, 1]])] }),
+    30: item(30, { recipes: [reaction([[4, 100], [5, 100]])] }),
+    31: item(31, { tradable: false, recipes: [reaction([[4, 10]])] }),
+    4: item(4),
+    5: item(5),
+    32: item(32),
+  };
+  const prices = { 1: { sell: 1e6, buy: 9e5 }, 30: { sell: 1000, buy: 900 }, 4: { sell: 10, buy: 9 }, 5: { sell: 100, buy: 90 }, 32: { sell: 1, buy: 0.9 } };
+  const settings = { productId: 1, qty: 10, mode: 'auto' };
+  const auto = run({ nodes, prices, adjusted: { 4: 10, 5: 100 }, reprocess, settings });
+  const target = auto.root.children[0];
+  assert.equal(target.kind, 'make'); // 选了直接反应
+  assert.equal(target.options.length, 3); // 购买、直接反应、未精炼路线
+  const unrefinedOption = target.options.find((o) => o.kind === 'refine');
+  assert.equal(unrefinedOption.manual, true);
+  assert.ok(unrefinedOption.cost < target.cost); // 这条路线其实更便宜，但不自动选
+  // 手动指定后：碎铁处理 V 级 → 提炼率 55% → 每批出 floor(73 × 0.55) = 40 个
+  const pinned = run({ nodes, prices, adjusted: { 4: 10, 5: 100 }, reprocess, settings, decisions: { 30: { kind: 'refine', src: 31 } } });
+  const viaUnrefined = pinned.root.children[0];
+  assert.equal(viaUnrefined.kind, 'refine');
+  assert.equal(viaUnrefined.detail.batches, Math.ceil(10 / 40));
+  near(viaUnrefined.detail.credit, Math.floor(173 * 0.55) * NET(0.9));
+});
+
+test('采购量或抵扣量超过挂单量时给出提示，采购价向加权均价靠拢', () => {
+  const nodes = { 1: item(1, { recipes: [manufacture([[TRIT, 100]], { out: 100 })] }), 2: item(TRIT) };
+  const prices = { 1: { sell: 5, buy: 4, buyVol: 10 }, 2: { sell: 10, buy: 8, sellVol: 50, sellWavg: 30 } };
+  const result = run({ nodes, prices, adjusted: { 2: 10 }, settings: { productId: 1, qty: 1, mode: 'buy' } });
+  // 需要 90 个物品 2，但卖方只挂了 50 个：单价 = 10 + (30 − 10) × 90/50 → 封顶 30
+  near(result.root.children[0].unitCost, 30);
+  assert.deepEqual(result.summary.thinPurchases.map((t) => t.id), [TRIT]);
+  // 99 个余量远超买方的 10 个
+  assert.deepEqual(result.summary.thinMarket.map((t) => t.id), [1]);
+});

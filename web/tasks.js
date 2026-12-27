@@ -1,0 +1,96 @@
+/**
+ * 从工艺树汇总需要排程的任务，供 schedule.js 分配给各个角色。
+ *
+ * 同一物品、同一配方的工序合并成一个任务（例如三处需要的机械元件合成一个任务），
+ * 工序之间“谁先谁后”的关系也从工艺树里带过来；T2 物品另外补上 T1 蓝图拷贝和发明两个科学任务。
+ * 行星开发不占角色的任务槽，不进入排程。
+ */
+const walk = (node, visit) => {
+  const stack = [node];
+  while (stack.length) {
+    const current = stack.pop();
+    visit(current);
+    for (let i = current.children.length - 1; i >= 0; i--) stack.push(current.children[i]);
+  }
+};
+
+/**
+ * @param {object[]} roots 各成品的工艺树根节点
+ * @param {object} nodes 工艺子图（取物品名）
+ * @returns {{tasks: object[], droppedEdges: number}} tasks 的 needs 为前置任务，next 为依赖它的任务
+ */
+export function collectTasks(roots, nodes = {}) {
+  const tasks = new Map();
+  const keyOf = (node) => `m:${node.id}:${node.recipe}`;
+  // 只把真正的工序（制造 / 反应）连起来；未精炼中间物先做出来再提炼，所以跳过提炼节点继续往下找
+  const link = (task, child) => {
+    if (child.k !== 'pi' && child.kind === 'make') task.needs.add(keyOf(child));
+    else if (child.kind === 'refine' && !child.viaFamily) for (const grand of child.children) link(task, grand);
+  };
+  for (const root of roots) {
+    walk(root, (node) => {
+      if (node.kind !== 'make' || node.k === 'pi') return;
+      const d = node.detail;
+      let task = tasks.get(keyOf(node));
+      if (!task) {
+        task = { key: keyOf(node), activity: d.activity, typeId: node.id, en: node.en, zh: node.zh, runs: 0, maxRuns: d.maxRuns, baseTime: d.baseTime, skills: d.skills ?? [], bpc: null, needs: new Set() };
+        tasks.set(task.key, task);
+      }
+      task.runs += d.runs;
+      task.bpc ??= d.bpc;
+      for (const child of node.children) link(task, child);
+    });
+  }
+
+  // T2：先拷贝 T1 蓝图副本，再发明，最后才轮到制造
+  for (const task of [...tasks.values()]) {
+    const b = task.bpc;
+    if (!b || !(b.attempts > 0)) continue;
+    const attempts = b.bpcs * b.attempts; // 期望的尝试次数（每张蓝图副本平均要 1 / 成功率 次）
+    let copyKey = null;
+    if (b.copyTimeBase != null) {
+      copyKey = `c:${task.typeId}`;
+      const t1 = nodes[b.t1Product];
+      tasks.set(copyKey, { key: copyKey, activity: 'copying', typeId: b.t1Product, en: t1?.en ?? '', zh: t1?.zh ?? '', runs: attempts, maxRuns: b.t1MaxRuns || 1, baseTime: b.copyTimeBase, skills: [], needs: new Set(), label: '蓝图拷贝' });
+    }
+    const inventKey = `i:${task.typeId}`;
+    tasks.set(inventKey, { key: inventKey, activity: 'invention', typeId: task.typeId, en: task.en, zh: task.zh, runs: attempts, maxRuns: 1, baseTime: b.inventionTimeBase, skills: b.invSkills ?? [], needs: new Set(copyKey ? [copyKey] : []), label: '发明' });
+    task.needs.add(inventKey);
+  }
+
+  // 合并之后可能出现环（成品甲的工序需要乙，成品乙的工序又需要甲）。按发现顺序尽量多地保留先后关系，
+  // 会让图成环的那条关系丢掉，排程时把它当作互不依赖。
+  const order = [...tasks.keys()];
+  const next = new Map(order.map((key) => [key, new Set()]));
+  const reaches = (from, to) => {
+    const seen = new Set([from]);
+    const stack = [from];
+    while (stack.length) {
+      const current = stack.pop();
+      if (current === to) return true;
+      for (const follower of next.get(current) ?? []) {
+        if (!seen.has(follower)) {
+          seen.add(follower);
+          stack.push(follower);
+        }
+      }
+    }
+    return false;
+  };
+  let droppedEdges = 0;
+  for (const key of order) {
+    for (const need of tasks.get(key).needs) {
+      // 如果 key 已经能走到 need，再加上 need → key 就成环，这条关系只能丢掉
+      if (need === key || !tasks.has(need)) continue;
+      if (reaches(key, need)) droppedEdges++;
+      else next.get(need).add(key);
+    }
+  }
+  return {
+    tasks: order.map((key) => {
+      const { needs, ...rest } = tasks.get(key);
+      return { ...rest, needs: [...needs].filter((need) => next.get(need).has(key)), next: [...next.get(key)] };
+    }),
+    droppedEdges,
+  };
+}

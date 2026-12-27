@@ -1,0 +1,70 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>EVE 工业计算</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect width='16' height='16' rx='3' fill='%23191919'/%3E%3Cpath d='M3 11.5 6.5 5l2 3.4L10.5 4 13 11.5' fill='none' stroke='%23338ced' stroke-width='1.8' stroke-linejoin='round' stroke-linecap='round'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-mark" aria-hidden="true"></span>
+      <div>
+        <h1>EVE 工业计算</h1>
+        <p class="brand-sub">欧服 Tranquility · 从矿石到成品的原材料与收益</p>
+      </div>
+    </div>
+    <div class="search" id="search-box">
+      <input id="search" type="search" placeholder="搜索成品并加入生产清单（中文名或英文名），例如：地精灵 II、Hobgoblin II、燃料块" autocomplete="off" spellcheck="false" aria-label="搜索成品">
+      <div id="search-results" class="search-results" role="listbox" hidden></div>
+    </div>
+    <div class="topbar-actions">
+      <button id="settings-toggle" class="btn settings-toggle" type="button" aria-expanded="false" aria-controls="settings">计算设置</button>
+      <label class="inline-field">贸易枢纽
+        <select id="hub" aria-label="贸易枢纽"></select>
+      </label>
+      <button id="refresh" class="btn" type="button" title="忽略缓存，重新获取市场价格与星系成本指数">刷新价格</button>
+    </div>
+  </header>
+
+  <main class="layout">
+    <div class="sidebar">
+      <section class="plan" id="plan" aria-label="生产清单"></section>
+      <aside class="settings" id="settings" aria-label="计算设置"></aside>
+    </div>
+
+    <section class="content">
+      <div id="status" class="status-line" hidden></div>
+      <div id="summary" class="summary" aria-live="polite"></div>
+
+      <nav class="tabs" role="tablist" aria-label="视图">
+        <button class="tab" role="tab" type="button" data-tab="tree" aria-selected="true">工艺树</button>
+        <button class="tab" role="tab" type="button" data-tab="raw" aria-selected="false">原材料汇总</button>
+        <button class="tab" role="tab" type="button" data-tab="refine" aria-selected="false">提炼方案</button>
+        <button class="tab" role="tab" type="button" data-tab="cost" aria-selected="false">成本构成</button>
+        <button class="tab" role="tab" type="button" data-tab="schedule" aria-selected="false">任务安排</button>
+      </nav>
+
+      <div id="pane-tree" class="pane" role="tabpanel">
+        <div id="product-picker" class="product-picker" hidden></div>
+        <div id="tree-body"></div>
+      </div>
+      <div id="pane-raw" class="pane" role="tabpanel" hidden></div>
+      <div id="pane-refine" class="pane" role="tabpanel" hidden></div>
+      <div id="pane-cost" class="pane" role="tabpanel" hidden></div>
+      <div id="pane-schedule" class="pane" role="tabpanel" hidden></div>
+
+      <footer class="footnote">
+        <span id="data-note"></span>
+        <button id="check-sde" class="link" type="button">检查 SDE 更新</button>
+      </footer>
+    </section>
+  </main>
+
+  <div id="tooltip" class="tooltip" role="tooltip" hidden></div>
+  <div id="toast" class="toast" hidden></div>
+  <script type="module" src="/app.js"></script>
+</body>
+</html>
