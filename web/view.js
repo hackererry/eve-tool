@@ -118,6 +118,11 @@ export function renderSummary(container, result, nameOf = () => '') {
       `${one ? `共 ${fmtQty(one.qty)} 件，合计 ${fmtIsk(one.totalCost)}` : `合计 ${fmtIsk(s.totalCost)}`}${s.excess > 0.005 ? `；含余料盈余 ${fmtIsk(s.excess)}（未抵成负成本）` : ''}`,
     ),
     tile('成品总体积', fmtVol(s.totalVolume), one ? `单件 ${fmtVol(one.unitVolume)} × ${fmtQty(one.qty)} 件` : `${list.length} 种成品合计`),
+    tile(
+      '单位体积利润',
+      s.profitPerVolume == null ? '—' : `${fmtIsk(s.profitPerVolume)}/m³`,
+      s.totalVolume > 0 ? `利润 ÷ 成品总体积 ${fmtVol(s.totalVolume)}` : '成品体积为 0，无法计算',
+    ),
     tile('单件净售价', one ? fmtIsk(one.sale.net / one.qty) : '—', one ? `市场卖一价 ${fmtUnit(one.marketUnit)}，已扣税费` : `合计 ${fmtIsk(s.sale.net)}`),
     tile('利润率', fmtPct(s.margin), '利润 ÷ 净售价'),
     tile('成本利润率', fmtPct(s.roi), '利润 ÷ 成本'),
@@ -130,7 +135,7 @@ export function renderSummary(container, result, nameOf = () => '') {
           { class: 'tile tile-wide' },
           h('div', { class: 'tile-label' }, '各成品'),
           table(
-            [['成品'], ['数量', true], ['单件成本', true], ['单件净售价', true], ['体积', true], ['利润', true], ['利润率', true]],
+            [['成品'], ['数量', true], ['单件成本', true], ['单件净售价', true], ['体积', true], ['单位体积利润', true], ['利润', true], ['利润率', true]],
             list.map((p) =>
               h(
                 'tr',
@@ -140,6 +145,7 @@ export function renderSummary(container, result, nameOf = () => '') {
                 h('td', { class: 'num' }, fmtIsk(p.unitCost)),
                 h('td', { class: 'num' }, p.sale.net > 0 ? fmtIsk(p.sale.net / p.qty) : '—'),
                 h('td', { class: 'num', title: `单件 ${fmtVol(p.unitVolume)}` }, fmtVol(p.totalVolume)),
+                h('td', { class: 'num' }, p.profitPerVolume == null ? '—' : `${fmtIsk(p.profitPerVolume)}/m³`),
                 h('td', { class: `num ${p.profit >= 0 ? 'pos' : 'neg'}` }, fmtSigned(p.profit, fmtIsk)),
                 h('td', { class: 'num' }, fmtPct(p.margin)),
               ),

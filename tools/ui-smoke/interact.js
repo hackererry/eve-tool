@@ -29,7 +29,12 @@
     check('地址栏记录了当前视图', /p=\d+/.test(location.hash), location.hash);
     check(
       '生产清单与汇总显示成品体积及清单总体积',
-      /m³\/件/.test(text($('plan'))) && /本批总体积 [\d.,]+( 万| 亿)? m³/.test(text(document.querySelector('#plan .plan-total'))) && /成品总体积/.test(text($('summary'))) && /m³/.test(text($('summary'))),
+      /m³\/件/.test(text($('plan'))) &&
+        /本批总体积 [\d.,]+( 万| 亿)? m³/.test(text(document.querySelector('#plan .plan-total'))) &&
+        /成品总体积/.test(text($('summary'))) &&
+        /单位体积利润/.test(text($('summary'))) &&
+        /\/m³/.test(text($('summary'))),
+      `${text(document.querySelector('#plan .plan-vol'))} / ${text(document.querySelector('#plan .plan-total'))} / ${text(document.querySelector('#summary'))?.slice(0, 90)}`,
       `${text(document.querySelector('#plan .plan-vol'))} / ${text(document.querySelector('#plan .plan-total'))} / ${text(document.querySelector('#summary'))?.slice(0, 60)}`,
     );
 

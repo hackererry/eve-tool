@@ -767,9 +767,10 @@ export function calculate(input) {
     const breakdown = costBreakdown(productRoot);
     breakdown.excess = excess;
     const unitVolume = volumeOf(Number(id));
+    const totalVolume = unitVolume * Number(qty);
     return {
       id: Number(id), qty: Number(qty), root: productRoot, totalCost, unitCost: totalCost / Number(qty), excess,
-      unitVolume, totalVolume: unitVolume * Number(qty), sale, profit,
+      unitVolume, totalVolume, profitPerVolume: totalVolume > 0 ? profit / totalVolume : null, sale, profit,
       margin: sale.net > 0 ? profit / sale.net : 0, roi: totalCost > 0 ? profit / totalCost : 0, marketUnit: price(Number(id), 'sell'),
       breakdown,
     };
@@ -806,6 +807,8 @@ export function calculate(input) {
       /** 成品体积（m³）：全部成品的合计与单件（只有一个成品时） */
       totalVolume,
       unitVolume: single ? single.unitVolume : null,
+      /** 单位体积利润（ISK/m³）：利润 ÷ 成品总体积 */
+      profitPerVolume: totalVolume > 0 ? profit / totalVolume : null,
       /** 余料盈余：抵扣超过成本的部分（不计入成本，但计入利润） */
       excess,
       sale,

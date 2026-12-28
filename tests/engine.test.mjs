@@ -465,3 +465,16 @@ test('体积：成品单件 / 总体积与外购物料的体积小计', () => {
   assert.equal(noVol.summary.totalVolume, 0);
   assert.equal(noVol.purchases[0].volume, 0);
 });
+
+test('单位体积利润：利润 ÷ 成品总体积', () => {
+  const nodes = { 1: item(1, { vol: 5, recipes: [manufacture([[2, 100]])] }), 2: item(2, { vol: 0.01 }) };
+  const prices = { 1: { sell: 20, buy: 18 }, 2: { sell: 10, buy: 8 } };
+  const result = run({ nodes, prices, adjusted: { 2: 10 }, settings: { productId: 1, qty: 3, mode: 'buy' } });
+  const totalVolume = result.summary.totalVolume; // 15 m³
+  near(result.summary.profitPerVolume, result.summary.profit / totalVolume);
+  near(result.products[0].profitPerVolume, result.products[0].profit / 15);
+  // 没有体积时无法计算
+  const noVol = run({ ...SIMPLE, settings: { productId: 1, qty: 1, mode: 'buy' } });
+  assert.equal(noVol.summary.profitPerVolume, null);
+  assert.equal(noVol.products[0].profitPerVolume, null);
+});
