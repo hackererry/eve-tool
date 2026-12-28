@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { calculate } from '../web/engine.js';
-import { estimateFill, robustPrice, salesTaxRate } from '../web/rules.js';
+import { brokerFeeRate, defaultSettings, estimateFill, robustPrice, salesTaxRate } from '../web/rules.js';
 
 // ---- 测试用的合成数据与辅助函数 -----------------------------------------------------
 
@@ -477,4 +477,20 @@ test('单位体积利润：利润 ÷ 成品总体积', () => {
   const noVol = run({ ...SIMPLE, settings: { productId: 1, qty: 1, mode: 'buy' } });
   assert.equal(noVol.summary.profitPerVolume, null);
   assert.equal(noVol.products[0].profitPerVolume, null);
+});
+
+test('挂单收购（买一价）时采购成本包含下购买订单的经纪人费用', () => {
+  const sellSide = run({ ...SIMPLE, settings: { productId: 1, qty: 1, mode: 'buy', buySide: 'sell' } });
+  const buySide = run({ ...SIMPLE, settings: { productId: 1, qty: 1, mode: 'buy', buySide: 'buy' } });
+  const rate = brokerFeeRate(defaultSettings().skills); // 经纪人关系学 5 级、无声望：1.5%
+  near(rate, 0.015);
+  near(sellSide.summary.purchaseBrokerRate, 0);
+  near(buySide.summary.purchaseBrokerRate, rate);
+  near(sellSide.summary.breakdown.purchases, 90 * 10); // 卖一价直接买入，不计经纪费
+  near(buySide.summary.breakdown.purchases, 90 * 8 * (1 + rate)); // 买一价 8 ×（1 + 1.5%）
+  near(buySide.summary.totalCost - sellSide.summary.totalCost, 90 * 8 * (1 + rate) - 90 * 10);
+  // 关掉挂单收购后不再有采购经纪费
+  const noBroker = run({ ...SIMPLE, settings: { productId: 1, qty: 1, mode: 'buy', buySide: 'buy', skills: { brokerRelations: 0, factionStanding: 0, corpStanding: 0 } } });
+  near(noBroker.summary.purchaseBrokerRate, 0.03);
+  near(noBroker.summary.breakdown.purchases, 90 * 8 * 1.03);
 });

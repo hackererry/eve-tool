@@ -172,7 +172,7 @@ function detailText(node, buySide) {
   if (node.kind === 'none') return '没有市场价格，也没有可用的配方';
   if (node.kind === 'buy') {
     if (d?.source === 'pi0') return '本星球开采的行星原料，按设定单价计入';
-    return `按${buySideLabel(buySide)}采购`;
+    return `按${buySideLabel(buySide)}采购${buySide === 'buy' ? '（挂单收购，含经纪费）' : ''}`;
   }
   if (node.kind === 'refine') {
     if (node.family) return '由原料提炼，用量见“提炼方案”';
@@ -455,6 +455,9 @@ export function renderCost(container, result, name) {
       : null,
     b.excess > 0.005
       ? h('p', { class: 'hint', style: { margin: '-6px 6px 14px' } }, `余料盈余 ${fmtIsk(b.excess, { compact: false })} ISK：多生产产物 / 副产品卖出后超出成本的部分，单独计入收益，不把成本抵成负数`)
+      : null,
+    s.purchaseBrokerRate > 0.00005
+      ? h('p', { class: 'hint', style: { margin: '-6px 6px 14px' } }, `采购按买一价（挂单收购）计价，外购物料成本已包含经纪人费用 ${fmtPct(s.purchaseBrokerRate, 2)}（下购买订单时收取，费率随“经纪人关系学”等技能变化）。`)
       : null,
     h('div', { class: 'group' },
       h('h3', null, '成本与售价', h('span', { class: 'muted' }, '同一比例尺')),

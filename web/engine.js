@@ -150,6 +150,9 @@ export function calculate(input) {
   const facilities = buildFacilities(input.structures ?? []);
   const skills = S.skills;
   const salesTax = salesTaxRate(skills);
+  // 采购按买一价（挂单收购）计价时，下购买订单同样要付经纪人费用（与挂单出售同一费率）；
+  // 按卖一价是直接吃卖单，不计经纪费。
+  const purchaseBrokerRate = S.buySide === 'buy' ? brokerFeeRate(skills) : 0;
 
   // ---- 角色 ---------------------------------------------------------------------
   const itemTimeSkills = Array.isArray(input.itemTimeSkills) || input.itemTimeSkills instanceof Set ? [...input.itemTimeSkills] : null;
@@ -180,6 +183,11 @@ export function calculate(input) {
   const price = (id, side) => (input.priceOf ? input.priceOf(id, side) : null);
   /** 成交单价：数量接近该价位挂单总量时向加权均价靠拢（由调用方的 fillPriceOf 实现） */
   const unitPrice = (id, side, qty) => (input.fillPriceOf ? input.fillPriceOf(id, side, qty) : price(id, side));
+  /** 采购单价：按设置选择卖一价（立即买）或买一价（挂单收购，含经纪人费用）。 */
+  const purchaseUnitPrice = (id, qty) => {
+    const unit = unitPrice(id, S.buySide, qty);
+    return unit == null ? null : unit * (1 + purchaseBrokerRate);
+  };
   /** 立即出售 qty 个单位、卖给买单的净收入。按 5% 分位买价估值，不被一两单位的高价买单误导。 */
   const sellValue = (id, qty = 0) => {
     const p = unitPrice(id, 'buy', qty);
@@ -187,8 +195,11 @@ export function calculate(input) {
     const robust = input.robustPriceOf?.(id, 'buy');
     return (robust != null && robust > 0 ? Math.min(p, robust) : p) * (1 - salesTax);
   };
-  /** 采购单价：只看所选一侧的挂单。没有卖单就是买不到，不能拿买价来代替。 */
-  const buyUnit = (id) => price(id, S.buySide);
+  /** 采购单价：只看所选一侧的挂单（挂单收购含经纪费）。没有卖单就是买不到，不能拿买价来代替。 */
+  const buyUnit = (id) => {
+    const unit = price(id, S.buySide);
+    return unit == null ? null : unit * (1 + purchaseBrokerRate);
+  };
   /** 单件体积（m³），来自 SDE 的 type 体积；数据里没有时按 0 计。 */
   const volumeOf = (id) => {
     const v = Number(nodes[id]?.vol);
@@ -272,7 +283,7 @@ export function calculate(input) {
         const unit = marketUnit ?? 0;
         return { kind: 'buy', source: 'pi0', unit, cost: qty * unit, available: true, p1: p1OfP0.get(node.id) ?? null, noPrice: marketUnit == null };
       }
-      const unit = node?.tradable ? unitPrice(node.id, S.buySide, qty) : null;
+      const unit = node?.tradable ? purchaseUnitPrice(node.id, qty) : null;
       return { kind: 'buy', unit, cost: unit == null ? Number.NaN : qty * unit, available: unit != null };
     };
 
@@ -711,7 +722,7 @@ export function calculate(input) {
   for (const plan of Object.values(plans)) {
     if (!usedFamilies.has(plan.family)) continue;
     for (const ore of plan.ores) {
-      const unit = unitPrice(ore.srcId, S.buySide, ore.units);
+      const unit = purchaseUnitPrice(ore.srcId, ore.units);
       if (unit == null) missing.add(ore.srcId);
       addPurchase(ore.srcId, ore.units, unit ?? 0, entries[ore.srcId]?.k === 'ice' ? 'ice_ore' : entries[ore.srcId]?.k === 'moon' ? 'moon_ore' : 'ore');
     }
@@ -809,6 +820,8 @@ export function calculate(input) {
       unitVolume: single ? single.unitVolume : null,
       /** 单位体积利润（ISK/m³）：利润 ÷ 成品总体积 */
       profitPerVolume: totalVolume > 0 ? profit / totalVolume : null,
+      /** 采购走挂单收购（买一价）时的经纪人费率；按卖一价立即买入时为 0 */
+      purchaseBrokerRate,
       /** 余料盈余：抵扣超过成本的部分（不计入成本，但计入利润） */
       excess,
       sale,
