@@ -26,6 +26,7 @@ npm start
 | 命令 | 作用 |
 | --- | --- |
 | `npm start` | 启动网页界面。`npm start -- --no-open` 不自动打开浏览器，`npm start -- --port 9000` 指定端口 |
+| `npm run dev` | 开发模式：监听 `src/`、`web/`、`tools/` 的文件变化并自动重启服务（不自动打开浏览器，打开一次 <http://127.0.0.1:8765/>，改完刷新浏览器即可） |
 | `npm run import` | 下载 / 更新 SDE 数据（已是最新时自动跳过，`npm run import -- --force` 强制重导） |
 | `npm run calc -- 地精灵 II 10 make` | 命令行直接算一个成品，结果输出到终端（`--chars=3` 另给出 3 个满技能角色的并行完成用时） |
 | `npm test` | 单元测试与基于真实 SDE 数据的集成测试，不需要联网 |

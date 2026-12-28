@@ -9,6 +9,7 @@
   },
   "scripts": {
     "start": "node src/server.mjs",
+    "dev": "node --watch-path=src --watch-path=web --watch-path=tools src/server.mjs --no-open",
     "import": "node tools/import-sde.mjs",
     "calc": "node tools/calc.mjs",
     "test": "node --test \"tests/**/*.test.mjs\"",
