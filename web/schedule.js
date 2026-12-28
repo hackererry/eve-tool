@@ -38,29 +38,51 @@ function integerParts(n, k) {
  */
 export function splitTasksIntoBatches(tasks, batches) {
   if (!(batches > 1)) return tasks;
-  const taskByKey = new Map(tasks.map((t) => [t.key, t]));
-  const counts = new Map();
   const partsByKey = new Map();
   for (const t of tasks) {
     const rounded = Math.round(t.runs);
     const isInteger = Math.abs(t.runs - rounded) < EPS && rounded >= 1;
     const count = isInteger ? Math.min(batches, rounded) : batches;
-    counts.set(t.key, count);
-    const parts = isInteger ? integerParts(rounded, count) : new Array(count).fill(t.runs / count);
-    partsByKey.set(t.key, parts);
+    partsByKey.set(t.key, isInteger ? integerParts(rounded, count).map((runs) => ({ runs })) : new Array(count).fill({ runs: t.runs / count }));
+  }
+  return buildBatchedTasks(tasks, partsByKey);
+}
+
+/** 用每个任务拆好的批次（[{runs}]）构建带依赖的流水批次任务；下游批次按 needRatios 的累计数量依赖上游批次。 */
+function buildBatchedTasks(tasks, partsByKey) {
+  const taskByKey = new Map(tasks.map((t) => [t.key, t]));
+  const info = new Map();
+  for (const t of tasks) {
+    const parts = partsByKey.get(t.key) ?? [{ runs: t.runs }];
+    let cum = 0;
+    const multi = parts.length > 1;
+    const list = parts.map((part, index) => {
+      cum += part.runs;
+      return { key: multi ? `${t.key}#${index}` : t.key, index, runs: part.runs, cum };
+    });
+    info.set(t.key, { list, total: cum });
   }
   const out = [];
   for (const t of tasks) {
-    const count = counts.get(t.key);
-    const parts = partsByKey.get(t.key);
-    for (let i = 0; i < count; i++) {
+    const list = info.get(t.key).list;
+    for (const part of list) {
       const needs = new Set();
-      if (i > 0) needs.add(`${t.key}#${i - 1}`);
       for (const need of t.needs ?? []) {
-        if (need === t.key || !taskByKey.has(need)) continue;
-        needs.add(`${need}#${Math.min(i, counts.get(need) - 1)}`);
+        if (need === t.key || !info.has(need)) continue;
+        const up = info.get(need).list;
+        const upTask = taskByKey.get(need);
+        const ratio = t.needRatios?.[need] ?? (t.runs > 0 && upTask?.runs > 0 ? upTask.runs / t.runs : 1);
+        const required = ratio * part.cum;
+        if (!(required > EPS)) continue;
+        // 下游这一批累计需要的上游量：依赖上游前若干批直到累计量足够（它们可能并行，全部完成后即可开工）
+        let produced = 0;
+        for (const upPart of up) {
+          needs.add(upPart.key);
+          produced += upPart.runs;
+          if (produced >= required - EPS) break;
+        }
       }
-      out.push({ ...t, key: `${t.key}#${i}`, runs: parts[i], needs: [...needs], next: [], batch: { index: i, count } });
+      out.push({ ...t, key: part.key, runs: part.runs, needs: [...needs], next: [], batch: { index: part.index, count: list.length } });
     }
   }
   const byKey = new Map(out.map((t) => [t.key, t]));
@@ -68,6 +90,69 @@ export function splitTasksIntoBatches(tasks, batches) {
     for (const need of t.needs) byKey.get(need)?.next.push(t.key);
   }
   return out;
+}
+
+/** 某个任务在某个角色身上一个周期能做多少 run（该角色该类别所有任务槽连续工作一个周期）。 */
+function cycleCapacityRuns(t, o, cycleSeconds, isInteger) {
+  const slots = o.c.slots[o.pool] ?? o.c.free[o.pool].length;
+  const perCycle = cycleSeconds / Math.max(o.perRun, EPS);
+  if (isInteger) return Math.max(1, Math.floor(perCycle + EPS)) * slots;
+  return Math.max(EPS, perCycle * slots);
+}
+
+/** 按每个角色一个周期的产能把任务切成批次：先装满一个角色的周期产能，再溢出到下一个角色 / 下一个周期。 */
+export function splitTasksByCycleCapacity(tasks, characters, itemTimeSkills, cycleSeconds, allowSplit) {
+  const chars = characters.map((raw, index) => {
+    const char = normalizeCharacter(raw);
+    return { index, char, slots: characterSlots(char), free: {}, last: {} };
+  });
+  const options = buildOptions(tasks, chars, itemTimeSkills);
+  const partsByKey = new Map();
+  for (const t of tasks) {
+    const opts = options.get(t.key) ?? [];
+    if (!opts.length) {
+      partsByKey.set(t.key, [{ runs: t.runs }]);
+      continue;
+    }
+    const rounded = Math.round(t.runs);
+    const isInteger = Math.abs(t.runs - rounded) < EPS && rounded >= 1;
+    const caps = opts.map((o) => cycleCapacityRuns(t, o, cycleSeconds, isInteger));
+    if (isInteger) {
+      const parts = [];
+      let left = rounded;
+      let idx = 0;
+      while (left > 0 && parts.length < 200) {
+        const cap = Math.max(1, Math.round(caps[idx % caps.length]));
+        const size = Math.min(left, cap);
+        parts.push({ runs: size });
+        left -= size;
+        idx++;
+      }
+      if (left > 0) parts.push({ runs: left });
+      partsByKey.set(t.key, parts);
+    } else {
+      const cap = Math.max(caps[0], EPS);
+      const count = Math.max(1, Math.min(200, Math.ceil(t.runs / cap - EPS)));
+      partsByKey.set(t.key, Array.from({ length: count }, () => ({ runs: t.runs / count })));
+    }
+  }
+  return { tasks: buildBatchedTasks(tasks, partsByKey), batches: Math.max(1, ...[...partsByKey.values()].map((list) => list.length)) };
+}
+
+/** 构建任务在各角色上的可选执行方式（角色、任务槽类别、每 run 耗时）。 */
+function buildOptions(tasks, chars, itemTimeSkills) {
+  const options = new Map();
+  for (const t of tasks) {
+    const pool = POOL_OF[t.activity] ?? 'manufacturing';
+    const list = [];
+    for (const c of chars) {
+      if (!c.slots[pool] || !characterMeets(c.char, t.skills ?? [])) continue;
+      const levels = (t.skills ?? []).map(([id, level]) => [id, characterLevel(c.char, id)]);
+      list.push({ c, pool, perRun: t.baseTime * jobTimeMultiplier(c.char.skills, t.activity, levels, itemTimeSkills) });
+    }
+    options.set(t.key, list);
+  }
+  return options;
 }
 
 /**
@@ -81,16 +166,11 @@ export function planSchedule(tasks, characters, itemTimeSkills = null, options =
   const { allowSplit = false, cycleDays = 0 } = options;
   if (cycleDays > 0 && tasks.length) {
     const cycleSeconds = cycleDays * 86400;
-    // 先按不设周期试算自然完工时间；超过一个周期时按周期拆成多批做流水
-    const natural = scheduleCore(tasks, characters, itemTimeSkills, { allowSplit, cycleDays: 0 });
-    if (natural.makespan > cycleSeconds + EPS) {
-      const batches = Math.min(20, Math.ceil(natural.makespan / cycleSeconds - EPS));
-      if (batches > 1) {
-        const result = scheduleCore(splitTasksIntoBatches(tasks, batches), characters, itemTimeSkills, { allowSplit, cycleDays });
-        return { ...result, cycleDays, batches };
-      }
-    }
-    return { ...scheduleCore(tasks, characters, itemTimeSkills, { allowSplit, cycleDays }), cycleDays, batches: 1 };
+    // 周期模式：所有任务都按角色一个周期的产能切批（装得下就是 1 批，批次内会在该角色的槽位上并行排满），
+    // 超过一个角色周期产能的部分再拆成后续批次做流水
+    const { tasks: batchedTasks, batches } = splitTasksByCycleCapacity(tasks, characters, itemTimeSkills, cycleSeconds, allowSplit);
+    const result = scheduleCore(batchedTasks, characters, itemTimeSkills, { allowSplit, cycleDays });
+    return { ...result, cycleDays, batches };
   }
   return { ...scheduleCore(tasks, characters, itemTimeSkills, { allowSplit, cycleDays }), cycleDays, batches: 1 };
 }
@@ -161,8 +241,10 @@ function scheduleCore(tasks, characters, itemTimeSkills, { allowSplit, cycleDays
     const isInteger = Math.abs(t.runs - rounded) < EPS && rounded >= 2;
     // 科学任务（拷贝 / 发明）每个 run 是一次独立尝试，可以按整数 run 成批拆到多个科学槽（每批仍是完整的一单）
     const isScienceBatch = (t.activity === 'copying' || t.activity === 'invention') && isInteger && t.maxRuns > 1;
+    // 按周期产能切出来的批次（t.batch）：要在该角色自己的任务槽里把这一批并行排完，才能在一个周期内拉满
+    const isCycleBatch = !!t.batch && isInteger;
 
-    if (!allowSplit && !isScienceBatch) {
+    if (!allowSplit && !isScienceBatch && !isCycleBatch) {
       // 按人的操作：整个工序保持连续，交给一个角色；只为满足蓝图的单任务 run 上限拆成最少的整 run 任务
       const sizes = splitRuns(t.runs, t.maxRuns);
       let best = null;
@@ -208,85 +290,98 @@ function scheduleCore(tasks, characters, itemTimeSkills, { allowSplit, cycleDays
       continue;
     }
 
-    // 拆分模式：科学任务批量拆分，或开启 allowSplit 后制造/反应也拆分（只拆整数 run）
-    const candidates = [];
-    for (const o of opts) {
-      for (let slot = 0; slot < o.c.free[o.pool].length; slot++) {
-        candidates.push({ o, pool: o.pool, slot, perRun: o.perRun, free: o.c.free[o.pool][slot], lastKey: o.c.last[o.pool][slot] });
-      }
-    }
-    candidates.sort(
-      (a, b) =>
-        Math.max(a.free, ready) - Math.max(b.free, ready) ||
-        a.perRun - b.perRun ||
-        a.o.c.index - b.o.c.index ||
-        a.slot - b.slot,
-    );
+    // 拆分模式（科学任务批量 / 开启 allowSplit）：只在同一个角色自己的任务槽内拆分，不跨角色；
+    // 多个角色时各自评估，选最先完成的那个角色
     const chunks = [];
-    let finish = 0;
-    let placed = false;
-
-    if (isInteger) {
-      const maxRuns = Number.isFinite(t.maxRuns) && t.maxRuns > 0 ? Math.floor(t.maxRuns) : Infinity;
-      const minK = Math.max(1, Math.ceil(rounded / maxRuns - EPS));
-      const maxK = Math.min(candidates.length, rounded);
-      const choices = [];
-      for (let k = minK; k <= maxK; k++) {
-        const parts = integerParts(rounded, k);
-        if (parts[0] < 1 || parts[0] > maxRuns) continue;
-        let endMax = 0;
-        for (let i = 0; i < k; i++) {
-          const cand = candidates[i];
-          const start = alignStart(Math.max(cand.free, ready), cand.lastKey, t.key, isSource);
-          endMax = Math.max(endMax, start + cand.perRun * parts[i]);
-        }
-        choices.push({ k, finish: endMax, parts });
+    let chosen = null;
+    for (const o of opts) {
+      const cands = [];
+      for (let slot = 0; slot < o.c.free[o.pool].length; slot++) {
+        cands.push({ o, pool: o.pool, slot, perRun: o.perRun, free: o.c.free[o.pool][slot], lastKey: o.c.last[o.pool][slot] });
       }
-      if (choices.length) {
-        const fastest = Math.min(...choices.map((x) => x.finish));
-        // 几乎同样快时少拆几份，免得为了快一点点把任务切得很碎
-        const choice = choices.find((x) => x.finish <= fastest * 1.02 + EPS) ?? choices[0];
-        for (let i = 0; i < choice.k; i++) {
-          const cand = candidates[i];
-          const runs = choice.parts[i];
-          const start = alignStart(Math.max(cand.free, ready), cand.lastKey, t.key, isSource);
-          const end = start + cand.perRun * runs;
-          cand.o.c.free[cand.pool][cand.slot] = end;
-          cand.o.c.last[cand.pool][cand.slot] = t.key;
-          totalWork += end - start;
-          finish = Math.max(finish, end);
-          chunks.push({ character: cand.o.c.index, slot: cand.slot, pool: cand.pool, runs, start, end });
-        }
-        placed = true;
-      }
-    }
-    if (!placed) {
-      // 分数 run（按比例折算的中间产物）不做主动拆分，只在超过上限时拆成最少的份，逐份放到最早完成的槽
-      const sizes = splitRuns(t.runs, t.maxRuns);
-      for (const runs of sizes) {
-        let bestCand = null;
-        let bestEnd = Infinity;
-        let bestStart = 0;
-        for (const cand of candidates) {
-          const start = alignStart(Math.max(cand.free, ready), cand.lastKey, t.key, isSource);
-          const end = start + cand.perRun * runs;
-          if (end < bestEnd - EPS) {
-            bestCand = cand;
-            bestEnd = end;
-            bestStart = start;
+      cands.sort((a, b) => Math.max(a.free, ready) - Math.max(b.free, ready) || a.perRun - b.perRun || a.slot - b.slot);
+      let placement = null;
+      if (isInteger) {
+        const maxRuns = Number.isFinite(t.maxRuns) && t.maxRuns > 0 ? Math.floor(t.maxRuns) : Infinity;
+        const minK = Math.max(1, Math.ceil(rounded / maxRuns - EPS));
+        const maxK = Math.min(cands.length, rounded);
+        const choices = [];
+        for (let k = minK; k <= maxK; k++) {
+          const parts = integerParts(rounded, k);
+          if (parts[0] < 1 || parts[0] > maxRuns) continue;
+          let endMax = 0;
+          for (let i = 0; i < k; i++) {
+            const cand = cands[i];
+            const start = alignStart(Math.max(cand.free, ready), cand.lastKey, t.key, isSource);
+            endMax = Math.max(endMax, start + cand.perRun * parts[i]);
           }
+          choices.push({ k, finish: endMax, parts });
         }
-        bestCand.free = bestEnd;
-        bestCand.lastKey = t.key;
-        bestCand.o.c.free[bestCand.pool][bestCand.slot] = bestEnd;
-        bestCand.o.c.last[bestCand.pool][bestCand.slot] = t.key;
-        totalWork += bestEnd - bestStart;
-        finish = Math.max(finish, bestEnd);
-        chunks.push({ character: bestCand.o.c.index, slot: bestCand.slot, pool: bestCand.pool, runs, start: bestStart, end: bestEnd });
+        if (choices.length) {
+          let choice;
+          if (t.batch && cycleSeconds > 0) {
+            // 周期批次：在不多占槽位的前提下尽量拉满这个周期——选能在当前周期内做完的最少槽数（k 从小到大），
+            // 这样该工序把周期填得更满，同时把空闲槽位留给同周期的其它工序
+            const deadline = (Math.floor(ready / cycleSeconds + EPS) + 1) * cycleSeconds;
+            choice = choices.find((x) => x.finish <= deadline + EPS);
+          }
+          if (!choice) {
+            const fastest = Math.min(...choices.map((x) => x.finish));
+            // 几乎同样快时少拆几份，免得为了快一点点把任务切得很碎
+            choice = choices.find((x) => x.finish <= fastest * 1.02 + EPS) ?? choices[0];
+          }
+          const items = [];
+          for (let i = 0; i < choice.k; i++) {
+            const cand = cands[i];
+            const runs = choice.parts[i];
+            const start = alignStart(Math.max(cand.free, ready), cand.lastKey, t.key, isSource);
+            items.push({ slot: cand.slot, runs, start, end: start + cand.perRun * runs });
+          }
+          placement = { finish: choice.finish, items };
+        }
+      }
+      if (!placement) {
+        // 分数 run（按比例折算的中间产物）或必须拆的份数超过槽数时：按上限拆成最少的份，在同一个角色的槽上依次排
+        const local = cands.map((cand) => ({ ...cand }));
+        const items = [];
+        let endMax = 0;
+        for (const runs of splitRuns(t.runs, t.maxRuns)) {
+          let bestCand = null;
+          let bestEnd = Infinity;
+          let bestStart = 0;
+          for (const cand of local) {
+            const start = alignStart(Math.max(cand.free, ready), cand.lastKey, t.key, isSource);
+            const end = start + cand.perRun * runs;
+            if (end < bestEnd - EPS) {
+              bestCand = cand;
+              bestEnd = end;
+              bestStart = start;
+            }
+          }
+          bestCand.free = bestEnd;
+          bestCand.lastKey = t.key;
+          items.push({ slot: bestCand.slot, runs, start: bestStart, end: bestEnd });
+          endMax = Math.max(endMax, bestEnd);
+        }
+        placement = { finish: endMax, items };
+      }
+      if (
+        !chosen ||
+        placement.finish < chosen.finish - EPS ||
+        (Math.abs(placement.finish - chosen.finish) <= EPS &&
+          (o.perRun < chosen.o.perRun - EPS || (Math.abs(o.perRun - chosen.o.perRun) <= EPS && o.c.index < chosen.o.c.index)))
+      ) {
+        chosen = { o, ...placement };
       }
     }
-    done.set(t.key, finish);
-    scheduled.push({ ...t, chunks, start: Math.min(...chunks.map((chunk) => chunk.start)), finish });
+    for (const item of chosen.items) {
+      chosen.o.c.free[chosen.o.pool][item.slot] = item.end;
+      chosen.o.c.last[chosen.o.pool][item.slot] = t.key;
+      totalWork += item.end - item.start;
+      chunks.push({ character: chosen.o.c.index, slot: item.slot, pool: chosen.o.pool, runs: item.runs, start: item.start, end: item.end });
+    }
+    done.set(t.key, chosen.finish);
+    scheduled.push({ ...t, chunks, start: Math.min(...chunks.map((chunk) => chunk.start)), finish: chosen.finish });
   }
 
   const makespan = Math.max(0, ...scheduled.map((t) => t.finish));

@@ -89,7 +89,7 @@ function cycleOf(start, end, cycleSeconds) {
 }
 
 /** 任务显示名（流水分批时带「第 k/N 批」）。 */
-const taskTitle = (task) => `${task.label ? `${task.label}：` : ''}${task.zh || task.en}${task.batch ? `（第 ${task.batch.index + 1}/${task.batch.count} 批）` : ''}`;
+const taskTitle = (task) => `${task.label ? `${task.label}：` : ''}${task.zh || task.en}${task.batch && task.batch.count > 1 ? `（第 ${task.batch.index + 1}/${task.batch.count} 批）` : ''}`;
 
 /** 时间轴上的一个批次。 */
 function bar(batch, total, cycleSeconds) {
@@ -190,7 +190,7 @@ function taskList(stat, schedule, cycleSeconds) {
   const text = jobs.map((batch, i) => {
     const task = batch.task;
     const label = ACTIVITY[task.activity]?.[0] ?? '';
-    const what = `${task.label ? `${task.label} ` : ''}${task.zh || task.en}${task.batch ? `（第 ${task.batch.index + 1}/${task.batch.count} 批）` : ''}`;
+    const what = `${task.label ? `${task.label} ` : ''}${task.zh || task.en}${task.batch && task.batch.count > 1 ? `（第 ${task.batch.index + 1}/${task.batch.count} 批）` : ''}`;
     return `${i + 1}. ${cycleOf(batch.start, batch.end, cycleSeconds)}\t${fmtDuration(batch.start)} 开始（${fmtDuration(batch.end - batch.start)}）\t${label}\t${what} × ${fmtQty(batch.runs)} run${batch.jobs > 1 ? `（${batch.jobs} 个任务连续）` : ''}\t${POOL_NAME[batch.pool]}槽 ${batch.slot + 1}`;
   }).join('\n');
   const copy = h('button', { type: 'button', class: 'btn btn-sm' }, '复制清单');
@@ -235,7 +235,7 @@ function taskList(stat, schedule, cycleSeconds) {
                   task.label ? `${ACTIVITY[task.activity][0]}：` : '',
                   task.zh || task.en,
                   task.zh && task.zh !== task.en ? h('span', { class: 'en' }, task.en) : null,
-                  task.batch ? h('span', { class: 'muted' }, `（第 ${task.batch.index + 1}/${task.batch.count} 批）`) : null,
+                  task.batch && task.batch.count > 1 ? h('span', { class: 'muted' }, `（第 ${task.batch.index + 1}/${task.batch.count} 批）`) : null,
                   batch.jobs > 1 ? h('span', { class: 'muted' }, `（${batch.jobs} 个任务连续）`) : null,
                 ),
                 h('td', { class: 'num' }, fmtQty(batch.runs)),

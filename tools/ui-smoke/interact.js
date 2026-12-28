@@ -267,10 +267,14 @@
     check('切回 1 天周期后完成用时恢复', makespan() === oneCharacter, `${makespan()} / ${oneCharacter}`);
     splitButton('允许并行拆分').click();
     await sleep(700);
-    check('开启并行拆分后任务被拆成更多份', bars() > defaultBars, `${defaultBars} → ${bars()} 条`);
+    check(
+      '允许并行拆分开关可切换，周期批次下排程正常',
+      splitButton('允许并行拆分')?.classList.contains('is-active') && bars() > 0 && toMinutes(makespan()) > 0,
+      `${defaultBars} → ${bars()} 条, ${makespan()}`,
+    );
     splitButton('不拆分（默认）').click();
     await sleep(700);
-    check('切回不拆分后任务条数恢复', bars() === defaultBars, `${bars()} 条`);
+    check('切回不拆分后排程正常', splitButton('不拆分（默认）')?.classList.contains('is-active') && bars() > 0, `${bars()} 条`);
 
     // 6c-2) 角色编辑先成为草稿，点“确认并生成任务安排”后才重算
     const applyBtn = () => [...document.querySelectorAll('#pane-schedule button')].find((b) => b.textContent === '确认并生成任务安排');

@@ -257,20 +257,22 @@ test('安排周期：有前置的任务同周期接上继续做，独立新任�
   const DAY = 86400;
   // a 1 小时完成，b 依赖 a：按 1 天周期，b 在 a 完成后立即接着开始（同一周期内）
   const chained = planSchedule([task('a', 1, { next: ['b'] }), task('b', 1, { needs: ['a'] })], [worker], null, { cycleDays: 1 });
-  assert.equal(scheduledOf(chained, 'a').start, 0);
-  assert.equal(scheduledOf(chained, 'a').finish, 3600);
-  assert.equal(scheduledOf(chained, 'b').start, 3600);
-  assert.equal(scheduledOf(chained, 'b').finish, 7200);
+  const ca = scheduledOf(chained, 'a') ?? scheduledOf(chained, 'a#0');
+  const cb = scheduledOf(chained, 'b') ?? scheduledOf(chained, 'b#0');
+  assert.equal(ca.start, 0);
+  assert.equal(ca.finish, 3600);
+  assert.equal(cb.start, 3600);
+  assert.equal(cb.finish, 7200);
 
   // 只有一个槽时，两个互不依赖的独立任务：第二件要在槽上换线，对齐到下一个周期起点
   const single = char('s', { massProduction: 0 });
   const independent = planSchedule([task('a', 1), task('c', 1)], [single], null, { cycleDays: 1 });
-  assert.equal(scheduledOf(independent, 'a').start, 0);
-  assert.equal(scheduledOf(independent, 'c').start, DAY);
+  assert.equal((scheduledOf(independent, 'a') ?? scheduledOf(independent, 'a#0')).start, 0);
+  assert.equal((scheduledOf(independent, 'c') ?? scheduledOf(independent, 'c#0')).start, DAY);
 
   // 同一任务的连续批次（受单任务上限 100 强制拆成 10 份）不受周期边界影响
   const many = planSchedule([task('x', 1000, { maxRuns: 100, baseTime: 10 })], [worker], null, { cycleDays: 1 });
-  const x = scheduledOf(many, 'x');
+  const x = scheduledOf(many, 'x') ?? scheduledOf(many, 'x#0');
   assert.equal(x.chunks.length, 10);
   assert.equal(x.start, 0);
   // 2 个槽：各 5 份连续 100 run，完成时间 500 × 10 秒，不会每份都等一天
@@ -287,21 +289,46 @@ test('周期流水：大订单自动按周期拆批，下游先用第 1 批上�
   const b = task('b', 200, { activity: 'reaction', baseTime: 3600, needs: ['a'] });
   const sched = planSchedule([a, b], [worker], null, { cycleDays: 1 });
   assert.ok(sched.batches > 1, `应自动拆批，实际 batches=${sched.batches}`);
-  // 拆批后的任务 key 带 #i，run 总数守恒
+  // 按角色一个周期的产能（1 个槽 × 24 run/天）切批：a 100 run → 5 批（24,24,24,24,4），b 200 run → 9 批（24×8+8）
   const aBatches = sched.scheduled.filter((t) => t.key.startsWith('a#'));
   const bBatches = sched.scheduled.filter((t) => t.key.startsWith('b#'));
-  assert.equal(aBatches.length, sched.batches);
-  assert.equal(bBatches.length, sched.batches);
+  assert.equal(aBatches.length, 5);
+  assert.equal(bBatches.length, 9);
+  assert.equal(sched.batches, 9);
+  assert.deepEqual(aBatches.map((t) => t.runs).sort((x, y) => y - x), [24, 24, 24, 24, 4]);
   assert.equal(aBatches.reduce((sum, t) => sum + t.runs, 0), 100);
   assert.equal(bBatches.reduce((sum, t) => sum + t.runs, 0), 200);
-  assert.ok(bBatches.every((t) => t.batch && t.batch.count === sched.batches));
+  assert.ok(bBatches.every((t) => t.batch && t.batch.count === 9));
+  assert.ok(aBatches.every((t) => t.batch && t.batch.count === 5));
   // 流水重叠：b 第 1 批在 a 最后一批完成之前就已经开始（甚至完成）
   const a0 = scheduledOf(sched, 'a#0');
-  const aLast = scheduledOf(sched, `a#${sched.batches - 1}`);
+  const aLast = scheduledOf(sched, `a#${aBatches.length - 1}`);
   const b0 = scheduledOf(sched, 'b#0');
   assert.ok(b0.start >= a0.finish);
   assert.ok(b0.start < aLast.finish, `b#0 应在 a 最后一批结束前开始：${b0.start} vs ${aLast.finish}`);
   // 比不拆批（自然排程 300 小时 = 1080000 秒）更快
   const natural = planSchedule([a, b], [worker]);
   assert.ok(sched.makespan < natural.makespan, `${sched.makespan} < ${natural.makespan}`);
+});
+
+test('多角色：同一工序不跨角色拆分，先拉满一个角色的周期产能再溢出', () => {
+  const c1 = char('a', { laboratoryOperation: 5, advancedLaboratoryOperation: 5 }); // 11 个科学槽
+  const c2 = char('b', { laboratoryOperation: 5, advancedLaboratoryOperation: 5 });
+  // 发明 202 次、单个 3600s：一个角色一个周期（3 天）产能 = 11 × 72 = 792 run > 202，全部只给一个角色
+  const small = planSchedule([task('i:1', 202, { activity: 'invention', maxRuns: 500, baseTime: 3600 })], [c1, c2], null, { cycleDays: 3 });
+  const smallChunks = small.scheduled[0].chunks;
+  assert.equal(new Set(smallChunks.map((c) => c.character)).size, 1);
+  assert.equal(smallChunks.reduce((sum, c) => sum + c.runs, 0), 202);
+  // 周期内能做完的最少槽数（202 次 ÷ 每槽每周期 72 次 → 3 个槽），把周期填满同时不留碎片
+  assert.equal(smallChunks.length, 3);
+  assert.ok(smallChunks.every((c) => c.runs >= 1 && c.runs <= 72));
+
+  // 1500 次超过一个角色一个周期产能：第 1 批正好 792 且只属于一个角色，剩余溢出到另一个角色
+  const big = planSchedule([task('i:2', 1500, { activity: 'invention', maxRuns: 500, baseTime: 3600 })], [c1, c2], null, { cycleDays: 3 });
+  const batches = big.scheduled.filter((t) => t.key.startsWith('i:2#'));
+  assert.equal(batches.length, 2);
+  assert.equal(batches[0].runs, 792);
+  assert.equal(batches[1].runs, 708);
+  for (const t of batches) assert.equal(new Set(t.chunks.map((c) => c.character)).size, 1);
+  assert.notEqual(batches[0].chunks[0].character, batches[1].chunks[0].character); // 溢出的批次交给另一个角色
 });

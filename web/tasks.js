@@ -22,10 +22,17 @@ const walk = (node, visit) => {
 export function collectTasks(roots, nodes = {}) {
   const tasks = new Map();
   const keyOf = (node) => `m:${node.id}:${node.recipe}`;
-  // 只把真正的工序（制造 / 反应）连起来；未精炼中间物先做出来再提炼，所以跳过提炼节点继续往下找
-  const link = (task, child) => {
-    if (child.k !== 'pi' && child.kind === 'make') task.needs.add(keyOf(child));
-    else if (child.kind === 'refine' && !child.viaFamily) for (const grand of child.children) link(task, grand);
+  // 只把真正的工序（制造 / 反应）连起来；未精炼中间物先做出来再提炼，所以跳过提炼节点继续往下找。
+  // needRatios 记录每 1 run 本任务需要多少 run 上游任务（按比例把依赖数量带到分批流水排程里）。
+  const link = (task, child, parentNode) => {
+    const parentRuns = parentNode.detail.runs;
+    const addEdge = (upstream) => {
+      const key = keyOf(upstream);
+      task.needs.add(key);
+      if (parentRuns > 0) task.needRatios[key] = (task.needRatios[key] ?? 0) + upstream.detail.runs / parentRuns;
+    };
+    if (child.k !== 'pi' && child.kind === 'make') addEdge(child);
+    else if (child.kind === 'refine' && !child.viaFamily) for (const grand of child.children) link(task, grand, parentNode);
   };
   for (const root of roots) {
     walk(root, (node) => {
@@ -33,12 +40,12 @@ export function collectTasks(roots, nodes = {}) {
       const d = node.detail;
       let task = tasks.get(keyOf(node));
       if (!task) {
-        task = { key: keyOf(node), activity: d.activity, typeId: node.id, en: node.en, zh: node.zh, runs: 0, maxRuns: d.maxRuns, baseTime: d.baseTime, skills: d.skills ?? [], bpc: null, needs: new Set() };
+        task = { key: keyOf(node), activity: d.activity, typeId: node.id, en: node.en, zh: node.zh, runs: 0, maxRuns: d.maxRuns, baseTime: d.baseTime, skills: d.skills ?? [], bpc: null, needs: new Set(), needRatios: {} };
         tasks.set(task.key, task);
       }
       task.runs += d.runs;
       task.bpc ??= d.bpc;
-      for (const child of node.children) link(task, child);
+      for (const child of node.children) link(task, child, node);
     });
   }
 
@@ -52,12 +59,26 @@ export function collectTasks(roots, nodes = {}) {
     if (b.copyTimeBase != null) {
       copyKey = `c:${task.typeId}`;
       const t1 = nodes[b.t1Product];
-      tasks.set(copyKey, { key: copyKey, activity: 'copying', typeId: b.t1Product, en: t1?.en ?? '', zh: t1?.zh ?? '', runs: attempts, maxRuns: b.t1MaxRuns || 1, baseTime: b.copyTimeBase, skills: [], needs: new Set(), label: '蓝图拷贝' });
+      tasks.set(copyKey, { key: copyKey, activity: 'copying', typeId: b.t1Product, en: t1?.en ?? '', zh: t1?.zh ?? '', runs: attempts, maxRuns: b.t1MaxRuns || 1, baseTime: b.copyTimeBase, skills: [], needs: new Set(), needRatios: {}, label: '蓝图拷贝' });
     }
     const inventKey = `i:${task.typeId}`;
     // 游戏里单个发明任务可以设多个 run（每个 run 是一次尝试，消耗输入 BPC 的 1 run），单任务上限 500 run
-    tasks.set(inventKey, { key: inventKey, activity: 'invention', typeId: task.typeId, en: task.en, zh: task.zh, runs: attempts, maxRuns: 500, baseTime: b.inventionTimeBase, skills: b.invSkills ?? [], needs: new Set(copyKey ? [copyKey] : []), label: '发明' });
+    tasks.set(inventKey, {
+      key: inventKey,
+      activity: 'invention',
+      typeId: task.typeId,
+      en: task.en,
+      zh: task.zh,
+      runs: attempts,
+      maxRuns: 500,
+      baseTime: b.inventionTimeBase,
+      skills: b.invSkills ?? [],
+      needs: new Set(copyKey ? [copyKey] : []),
+      needRatios: copyKey ? { [copyKey]: 1 } : {}, // 每次尝试消耗 1 张 T1 拷贝
+      label: '发明',
+    });
     task.needs.add(inventKey);
+    if (task.runs > 0) task.needRatios[inventKey] = attempts / task.runs; // 每 1 run 制造需要的发明次数
   }
 
   // 合并之后可能出现环（成品甲的工序需要乙，成品乙的工序又需要甲）。按发现顺序尽量多地保留先后关系，
@@ -91,7 +112,9 @@ export function collectTasks(roots, nodes = {}) {
   return {
     tasks: order.map((key) => {
       const { needs, ...rest } = tasks.get(key);
-      return { ...rest, needs: [...needs].filter((need) => next.get(need).has(key)), next: [...next.get(key)] };
+      const keptNeeds = [...needs].filter((need) => next.get(need).has(key));
+      const needRatios = Object.fromEntries(Object.entries(rest.needRatios ?? {}).filter(([need]) => keptNeeds.includes(need)));
+      return { ...rest, needRatios, needs: keptNeeds, next: [...next.get(key)] };
     }),
     droppedEdges,
   };
