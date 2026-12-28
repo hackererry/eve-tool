@@ -53,17 +53,75 @@ test('排程：同一个角色的多个任务槽并行工作，有先后关系�
   assert.equal(scheduledOf(chained, 'b').start, 3600);
 });
 
-test('排程：任务很多时拆成多份放到各个任务槽上，每份不超过蓝图的单任务上限', () => {
+test('排程（默认按人的操作）：每个工序保持连续，只为单任务上限拆成最少的整 run 任务', () => {
+  const full = char('m', { massProduction: 5, advancedMassProduction: 5 });
+  // 1000 run / 上限 600 → 600 + 400，都在同一个角色上（放到两个槽并行）
+  const two = planSchedule([task('a', 1000, { maxRuns: 600 })], [full]);
+  const chunks = two.scheduled[0].chunks;
+  assert.deepEqual(chunks.map((c) => c.runs), [600, 400]);
+  assert.ok(chunks.every((c) => c.character === 0 && Number.isInteger(c.runs)));
+  assert.equal(two.makespan, 600 * 3600);
+
+  // 上限 100 → 10 个 100 run 的整任务，全部属于同一角色
+  const many = planSchedule([task('a', 1000)], [full]);
+  const manyChunks = many.scheduled[0].chunks;
+  assert.equal(manyChunks.length, 10);
+  assert.ok(manyChunks.every((c) => c.runs === 100 && c.character === 0));
+  assert.equal(manyChunks.length, 10);
+  near(many.makespan, 100 * 3600);
+  assert.equal(many.characters[0].slots.manufacturing, 11);
+
+  // 只有一个槽时 10 份依次执行
   const oneSlot = planSchedule([task('a', 1000)], [char('s', { massProduction: 0 })]);
   assert.equal(oneSlot.makespan, 1000 * 3600);
-  assert.equal(oneSlot.scheduled[0].chunks.length, 10); // 上限 100 run，至少拆 10 份
-  const many = planSchedule([task('a', 1000)], [char('m', { massProduction: 5, advancedMassProduction: 5 })]);
-  const chunks = many.scheduled[0].chunks;
+  assert.equal(oneSlot.scheduled[0].chunks.length, 10);
+
+  // 不超过上限时不拆：整数 run 是一个任务，分数 run 的反应也是一个连续任务
+  const whole = planSchedule([task('a', 500, { maxRuns: 600 })], [full]);
+  assert.equal(whole.scheduled[0].chunks.length, 1);
+  assert.equal(whole.scheduled[0].chunks[0].runs, 500);
+  near(whole.makespan, 500 * 3600);
+  const reaction = planSchedule([task('r', 3.04, { activity: 'reaction', maxRuns: 1000 })], [char('r', { reactions: 0 })]);
+  assert.equal(reaction.scheduled[0].chunks.length, 1);
+  assert.equal(reaction.scheduled[0].chunks[0].runs, 3.04);
+});
+
+test('排程（默认按人的操作）：整个工序只交给一个角色，不为了并行拆给多个角色', () => {
+  const a = char('a', { massProduction: 5 });
+  const b = char('b', { massProduction: 5 });
+  const one = planSchedule([task('a', 100, { maxRuns: 600 })], [a, b]);
+  assert.equal(one.scheduled[0].chunks.length, 1);
+  assert.equal(new Set(one.scheduled[0].chunks.map((c) => c.character)).size, 1);
+
+  // 每个角色只有 1 个槽时，两个互不依赖的任务分别落到不同角色上（而不是把一个任务拆给两人）
+  const oneEach = [char('a', { massProduction: 0 }), char('b', { massProduction: 0 })];
+  const both = planSchedule([task('x', 10, { maxRuns: 600 }), task('y', 10, { maxRuns: 600 })], oneEach);
+  assert.deepEqual(
+    both.scheduled.map((t) => t.chunks.map((c) => c.character)).flat(),
+    both.scheduled.map((t) => t.chunks[0].character),
+  );
+  assert.equal(new Set(both.scheduled.map((t) => t.chunks[0].character)).size, 2);
+});
+
+test('排程（开启并行拆分）：整数 run 的任务拆成整数份并行，分数 run 不主动拆', () => {
+  const full = char('m', { massProduction: 5, advancedMassProduction: 5 });
+  const split = planSchedule([task('a', 1000, { maxRuns: 100 })], [full], null, { allowSplit: true });
+  const chunks = split.scheduled[0].chunks;
   assert.equal(chunks.length, 11);
-  assert.ok(chunks.every((c) => c.runs <= 100 + 1e-6));
-  assert.equal(new Set(chunks.map((c) => c.slot)).size, 11);
-  near(many.makespan, (1000 / 11) * 3600);
-  assert.equal(many.characters[0].slots.manufacturing, 11);
+  assert.ok(chunks.every((c) => Number.isInteger(c.runs) && c.runs >= 1 && c.runs <= 100));
+  assert.equal(chunks.reduce((sum, c) => sum + c.runs, 0), 1000);
+  near(split.makespan, 91 * 3600); // 10 份 91 + 1 份 90
+  const normal = planSchedule([task('a', 1000, { maxRuns: 100 })], [full]);
+  assert.ok(split.makespan <= normal.makespan);
+
+  const split600 = planSchedule([task('a', 1000, { maxRuns: 600 })], [full], null, { allowSplit: true });
+  assert.equal(split600.scheduled[0].chunks.length, 11);
+  assert.ok(split600.scheduled[0].chunks.every((c) => Number.isInteger(c.runs) && c.runs >= 1 && c.runs <= 600));
+
+  // 分数 run 的项目即使开启开关也不主动拆
+  const frac = planSchedule([task('r', 3.04, { activity: 'reaction', maxRuns: 1000 })], [char('r', { reactions: 0 })], null, { allowSplit: true });
+  assert.equal(frac.scheduled[0].chunks.length, 1);
+  assert.equal(frac.scheduled[0].chunks[0].runs, 3.04);
 });
 
 test('排程：做得快的角色优先；没人满足技能要求时不排，并明确列出来', () => {

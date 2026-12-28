@@ -160,12 +160,31 @@ function taskList(stat, schedule) {
 
 /**
  * @param {HTMLElement} container
- * @param {{result:object, schedule:object, characters:object[], setCharacters:Function, showProduct:Function}} args
+ * @param {{result:object, schedule:object, characters:object[], setCharacters:Function, setSplitJobs:Function, showProduct:Function}} args
  */
-export function renderSchedule(container, { result, schedule, characters, setCharacters }) {
+export function renderSchedule(container, { result, schedule, characters, setCharacters, setSplitJobs }) {
   const s = result.summary;
   const hours = schedule.makespan / 3600;
   const stalled = schedule.unscheduled;
+  const splitJobs = !!result.settings?.splitJobs;
+  const splitControl = h(
+    'section',
+    { class: 'group' },
+    h('h3', null, '任务分配方式'),
+    h(
+      'div',
+      { class: 'segmented', role: 'group', 'aria-label': '任务分配方式' },
+      ...[
+        [false, '不拆分（默认）'],
+        [true, '允许并行拆分'],
+      ].map(([value, label]) => h('button', { type: 'button', class: splitJobs === value ? 'is-active' : null, onclick: () => setSplitJobs?.(value) }, label)),
+    ),
+    h(
+      'p',
+      { class: 'hint' },
+      '默认按人的操作习惯安排：每个工序保持一个连续任务，只由一个角色完成，仅在超过蓝图单任务 run 上限时拆成最少的整 run 任务。开启“允许并行拆分”后，才会把整数 run 的任务拆成多份并行到多个任务槽 / 角色以缩短完工时间（按整数 run 拆）。',
+    ),
+  );
   setContent(
     container,
     h(
@@ -179,6 +198,7 @@ export function renderSchedule(container, { result, schedule, characters, setCha
     stalled.length
       ? h('div', { class: 'status-line' }, `${stalled.length} 道工序没有角色能满足技能要求，没有排进安排（未计入完成用时）：${stalled.slice(0, 5).map((t) => t.zh || t.en).join('、')}${stalled.length > 5 ? ' 等' : ''}。在下面的角色里补上相应技能即可。`)
       : null,
+    splitControl,
     h('section', { class: 'group' },
       h('h3', null, '角色', h('span', { class: 'muted' }, '任务槽由“大规模生产 / 反应 / 实验室运作”几项技能决定；做得快慢和能否执行某道工序看其它技能')),
       h('div', { class: 'char-cards' }, ...characters.map((char, index) => characterCard(char, index, characters, setCharacters))),

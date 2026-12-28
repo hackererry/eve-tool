@@ -235,7 +235,7 @@ function recalc() {
     itemTimeSkills,
   });
   state.result = result;
-  state.schedule = planSchedule(result.tasks, state.characters, itemTimeSkills);
+  state.schedule = planSchedule(result.tasks, state.characters, itemTimeSkills, { allowSplit: !!state.settings.splitJobs });
   renderStatus(result);
   renderSummary($('summary'), result, (id) => state.nodes[id]?.zh || state.nodes[id]?.en || `#${id}`);
   renderPlan(state, planActions());
@@ -276,7 +276,20 @@ function renderPane() {
       pinOre: (materialId, srcId) => void (srcId == null ? delete state.settings.oreChoice[materialId] : (state.settings.oreChoice[materialId] = srcId), saveSettings(), recalc()),
     });
   } else if (state.tab === 'cost') renderCost($('pane-cost'), result);
-  else if (state.tab === 'schedule') renderSchedule($('pane-schedule'), { result, schedule: state.schedule, characters: state.characters, setCharacters, showProduct: (id) => void showProduct(id, true) });
+  else if (state.tab === 'schedule') {
+    renderSchedule($('pane-schedule'), {
+      result,
+      schedule: state.schedule,
+      characters: state.characters,
+      setCharacters,
+      setSplitJobs: (value) => {
+        state.settings.splitJobs = !!value;
+        saveSettings();
+        recalc();
+      },
+      showProduct: (id) => void showProduct(id, true),
+    });
+  }
 }
 
 /** 工艺树标签页正在显示的成品。 */

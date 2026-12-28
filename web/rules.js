@@ -116,6 +116,8 @@ export function defaultSettings() {
     qty: 1,
     /** 中间产物默认获取方式：buy 购买 | make 全流程自制 | auto 自动择优 */
     mode: 'buy',
+    /** 任务排程是否允许主动拆分到多个任务槽并行（默认 false：按人的操作，每个工序保持连续任务） */
+    splitJobs: false,
     /** 采购计价：sell 卖一价（立即买到） | buy 买一价（挂单收购） */
     buySide: 'sell',
     /** 成品出售：order 挂单 | instant 立即出售 */

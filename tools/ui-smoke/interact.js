@@ -47,11 +47,31 @@
     $('search').dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
     await sleep(600);
     const qtyInput = document.querySelector('#plan input[type="number"]');
-    qtyInput.value = '1000';
-    qtyInput.dispatchEvent(new Event('input', { bubbles: true }));
+    qtyInput.focus();
+    // 连续输入过程中只改输入框，不重算、不重建、不丢焦点
+    for (const typed of ['10', '100', '1000']) {
+      qtyInput.value = typed;
+      qtyInput.dispatchEvent(new Event('input', { bubbles: true }));
+    }
     await sleep(400);
+    check(
+      '连续输入数量时不触发重算且不丢焦点',
+      document.activeElement === qtyInput && document.querySelector('#plan input[type="number"]') === qtyInput && qtyInput.value === '1000' && !/x1000/.test(location.hash),
+      `${location.hash} / focused=${document.activeElement === qtyInput} / value=${qtyInput.value}`,
+    );
+    // 非法值回车恢复原数量
+    qtyInput.value = '0';
+    qtyInput.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+    await sleep(150);
+    check('非法数量按回车恢复原值', document.querySelector('#plan input[type="number"]')?.value === '1' && !/x1000/.test(location.hash), document.querySelector('#plan input[type="number"]')?.value);
+    // 按回车才提交并重算
+    const qtyAgain = document.querySelector('#plan input[type="number"]');
+    qtyAgain.value = '1000';
+    qtyAgain.dispatchEvent(new Event('input', { bubbles: true }));
+    qtyAgain.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+    await sleep(500);
     const rootQty = () => text(document.querySelector('#pane-tree tr.is-root td:nth-child(2)'));
-    check('修改生产数量后工艺树的成品数量跟着变', rootQty() === '1,000', rootQty());
+    check('按回车提交后工艺树的成品数量跟着变', rootQty() === '1,000' && /x1000/.test(location.hash), `${rootQty()} / ${location.hash}`);
     check('修改数量后各成品的明细跟着变', document.querySelector('#summary .tile-wide')?.textContent.includes('1,000'), text(document.querySelector('#summary .tile-wide'))?.slice(0, 80));
 
     // 3) 标签页切换
@@ -194,11 +214,38 @@
     check('时间轴有任务条和刻度', document.querySelectorAll('#pane-schedule .gbar').length > 3 && document.querySelectorAll('#pane-schedule .gantt-tick').length >= 2, `${document.querySelectorAll('#pane-schedule .gbar').length} 个任务条`);
     check('图例列出三类任务', document.querySelectorAll('#pane-schedule .legend-item').length === 3, '');
     check('有每个角色的任务清单', /任务安排（\d+ 项/.test(text(document.querySelector('#pane-schedule .task-list summary'))), text(document.querySelector('#pane-schedule .task-list summary')));
-    // 再加一个角色：完成用时应当变短
+    const splitButton = (label) => [...document.querySelectorAll('#pane-schedule .segmented button')].find((b) => b.textContent === label);
+    const bars = () => document.querySelectorAll('#pane-schedule .gbar').length;
+    const defaultBars = bars();
+    const t1Runs = [...document.querySelectorAll('#pane-schedule .task-list tbody tr')]
+      .filter((row) => /地精灵 I/.test(text(row)) && !/地精灵 II/.test(text(row)) && /制造/.test(text(row)) && !/蓝图拷贝|发明/.test(text(row)))
+      .map((row) => text(row.querySelector('td:nth-child(5)')));
+    check(
+      '默认“不拆分”模式下工序保持连续（地精灵 I 制造按上限拆成 600 + 401 两个整 run 任务）',
+      splitButton('不拆分（默认）')?.classList.contains('is-active') && t1Runs.length === 2 && t1Runs.includes('600') && t1Runs.includes('401'),
+      t1Runs.join(' | '),
+    );
+    splitButton('允许并行拆分').click();
+    await sleep(700);
+    check(
+      '开启并行拆分后任务被拆成更多份、完成用时不增加',
+      bars() > defaultBars && toMinutes(makespan()) <= toMinutes(oneCharacter),
+      `${defaultBars} → ${bars()} 条, ${oneCharacter} → ${makespan()}`,
+    );
+    splitButton('不拆分（默认）').click();
+    await sleep(700);
+    check('切回不拆分后任务条数恢复', bars() === defaultBars, `${bars()} 条`);
+
+    // 再加一个角色
     ;[...document.querySelectorAll('#pane-schedule button')].find((b) => b.textContent.includes('添加角色')).click();
     await sleep(600);
     check('添加角色后出现第二张角色卡', document.querySelectorAll('#pane-schedule .char-card').length === 2, '');
-    check('多一个角色后完成用时变短', toMinutes(makespan()) < toMinutes(oneCharacter), `${oneCharacter} → ${makespan()}`);
+    // 默认不拆分时整个工序只交给一个角色（不会拆给两人），开启并行拆分后多出的角色参与并行才会更快
+    splitButton('允许并行拆分').click();
+    await sleep(700);
+    check('两个角色 + 允许并行拆分后完成用时变短', toMinutes(makespan()) < toMinutes(oneCharacter), `${oneCharacter} → ${makespan()}`);
+    splitButton('不拆分（默认）').click();
+    await sleep(700);
     // 改技能：把第一个角色的“批量生产学”降到 0 级，制造任务槽变成 1
     const production = document.querySelector('#pane-schedule .char-skill select[aria-label="批量生产学"]');
     production.value = '0';
@@ -259,6 +306,7 @@
     const qtyInput2 = document.querySelector('#plan input[type="number"]');
     qtyInput2.value = '5';
     qtyInput2.dispatchEvent(new Event('input', { bubbles: true }));
+    qtyInput2.closest('.plan-row').querySelector('.plan-apply').click();
     [...document.querySelectorAll('#settings .segmented button')].find((b) => b.textContent === '购买中间品').click();
     await sleep(700);
     const storeEdited = readPlans();
