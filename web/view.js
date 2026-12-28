@@ -18,8 +18,19 @@ export function initTooltip(element) {
 
 /** 设置元素内容。与 replaceChildren 不同，会忽略 null / false，而不是把它们渲染成文字。 */
 export function setContent(el, ...children) {
+  // 每次渲染都会新建滚动容器（.table-wrap），直接替换会让滚动位置归零（展开/折叠时跳到顶部）；
+  // 这里先记下各滚动区域的滚动位置，渲染完再还原。
+  const scrolled = [...el.querySelectorAll('.table-wrap')].map((node) => [node.scrollTop, node.scrollLeft]);
   el.replaceChildren();
   for (const child of children.flat(Infinity)) if (child != null && child !== false) el.append(child);
+  if (scrolled.length) {
+    [...el.querySelectorAll('.table-wrap')].forEach((node, index) => {
+      const saved = scrolled[index];
+      if (!saved) return;
+      node.scrollTop = saved[0];
+      node.scrollLeft = saved[1];
+    });
+  }
 }
 
 /** 给元素加上悬停 / 聚焦提示。text() 返回提示内容的节点数组。 */

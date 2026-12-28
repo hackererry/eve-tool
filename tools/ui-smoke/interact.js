@@ -91,6 +91,19 @@
     check('全部展开后工艺树里出现“提炼”获取方式', chosenLabels.some((label) => label === '提炼'), [...new Set(chosenLabels)].join('/'));
     check('全部展开后没有无法获取的物品', document.querySelectorAll('#pane-tree tr.is-none').length === 0, document.querySelectorAll('#pane-tree tr.is-none').length);
 
+    // 5b) 折叠 / 展开时表格滚动位置保持，不跳回顶部
+    document.querySelector('#pane-tree .table-wrap').scrollTop = 300;
+    const foldRow = [...document.querySelectorAll('#pane-tree tbody tr:not(.is-root)')].find((tr) => tr.querySelector('.twist[aria-expanded="true"]'));
+    const foldName = text(foldRow?.querySelector('.zh'));
+    const rowsBeforeFold = document.querySelectorAll('#pane-tree tbody tr').length;
+    foldRow?.querySelector('.twist').click();
+    await sleep(300);
+    check('折叠后表格不跳回顶部', Math.abs(document.querySelector('#pane-tree .table-wrap').scrollTop - 300) <= 2 && document.querySelectorAll('#pane-tree tbody tr').length < rowsBeforeFold, `scrollTop=${document.querySelector('#pane-tree .table-wrap').scrollTop}`);
+    const foldedRow = [...document.querySelectorAll('#pane-tree tbody tr')].find((tr) => text(tr.querySelector('.zh')) === foldName);
+    foldedRow?.querySelector('.twist').click();
+    await sleep(300);
+    check('展开后表格仍不跳回顶部', Math.abs(document.querySelector('#pane-tree .table-wrap').scrollTop - 300) <= 2 && document.querySelectorAll('#pane-tree tbody tr').length === rowsBeforeFold, `scrollTop=${document.querySelector('#pane-tree .table-wrap').scrollTop}`);
+
     // 6) 把一个“自动”制造的中间产物改成购买，再恢复
     const autoMake = [...document.querySelectorAll('#pane-tree .opt.is-on.is-auto')].find((b) => /^(制造|反应|行星)/.test(b.textContent));
     const rowOf = (name) => [...document.querySelectorAll('#pane-tree tbody tr')].find((tr) => tr.querySelector('.zh')?.textContent === name && tr.querySelector('.opt.is-on'));
