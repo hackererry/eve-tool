@@ -524,6 +524,39 @@
   } catch (err) {
     log.push({ name: '热门成品操作抛出异常', ok: false, detail: `${err?.stack ?? err}`.slice(0, 400) });
   }
+  // 10) 清空生产清单
+  try {
+    const clearBtn = document.querySelector('#plan .plan-clear');
+    check('生产清单有清空按钮', !!clearBtn && clearBtn.disabled === false, text(clearBtn));
+    clearBtn.click();
+    await sleep(400);
+    check(
+      '清空后生产清单为空并提示、按钮禁用、地址栏清空',
+      document.querySelectorAll('#plan .plan-row').length === 0 &&
+        /生产清单为空/.test(text($('plan'))) &&
+        document.querySelector('#plan .plan-clear')?.disabled === true &&
+        !/#p=/.test(location.hash),
+      `${document.querySelectorAll('#plan .plan-row').length} 行 / ${location.hash} / ${text($('plan'))?.slice(0, 60)}`,
+    );
+    check(
+      '清空后汇总清空、当前面板显示空提示',
+      $('summary').children.length === 0 && /生产清单为空/.test(text(document.querySelector('.pane:not([hidden])'))),
+      `summary children=${$('summary').children.length} / ${text(document.querySelector('.pane:not([hidden])'))?.slice(0, 40)}`,
+    );
+    // 清空后还能继续搜索添加成品并恢复计算
+    $('search').value = 'hobgoblin ii';
+    $('search').dispatchEvent(new Event('input', { bubbles: true }));
+    await sleep(500);
+    $('search').dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+    await sleep(800);
+    check(
+      '清空后可重新添加成品并恢复计算',
+      document.querySelectorAll('#plan .plan-row').length === 1 && /2456/.test(location.hash) && !!document.querySelector('#summary .tile-hero .tile-value'),
+      `${location.hash} / ${text(document.querySelector('#plan .plan-name'))}`,
+    );
+  } catch (err) {
+    log.push({ name: '清空生产清单操作抛出异常', ok: false, detail: `${err?.stack ?? err}`.slice(0, 400) });
+  }
   check('运行期间没有脚本错误', errors.length === 0, errors.join(' | '));
   const failed = log.filter((entry) => !entry.ok);
   const pre = document.createElement('pre');

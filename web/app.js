@@ -289,7 +289,15 @@ function renderStatus(result) {
 }
 
 function renderPane() {
-  if (!state.result) return;
+  if (!state.result) {
+    const empty = () => h('div', { class: 'empty' }, '生产清单为空，用顶部搜索框添加成品。');
+    if (state.tab === 'tree') {
+      $('product-picker').hidden = true;
+      $('product-picker').replaceChildren();
+      $('tree-body').replaceChildren(empty());
+    } else $(`pane-${state.tab}`).replaceChildren(empty());
+    return;
+  }
   const result = state.result;
   if (state.tab === 'tree') {
     renderTree($('tree-body'), currentProduct() ?? result, {
@@ -346,7 +354,7 @@ function showProduct(id, jump = false) {
 }
 
 function planActions() {
-  return { add: (id) => void addProduct(id), setQty: setProductQty, remove: removeProduct, show: showProduct };
+  return { add: (id) => void addProduct(id), setQty: setProductQty, remove: removeProduct, show: showProduct, clear: clearProducts };
 }
 
 // ---- 方案管理（本地存储，见 plans.js） ------------------------------------------------
@@ -543,7 +551,10 @@ function readHash() {
 }
 
 function writeHash() {
-  if (!state.products.length) return;
+  if (!state.products.length) {
+    history.replaceState(null, '', `${location.pathname}${location.search}`);
+    return;
+  }
   const params = new URLSearchParams({ p: state.products.map((p) => `${p.id}x${p.qty}`).join(','), tab: state.tab, mode: state.settings.mode });
   if (state.products.length > 1) params.set('view', state.currentProductId);
   history.replaceState(null, '', `#${params}`);
@@ -609,6 +620,28 @@ function setProductQty(id, qty) {
   saveSettings();
   writeHash();
   recalc();
+}
+
+/** 清空生产清单。 */
+function clearProducts() {
+  if (!state.products.length) return;
+  state.products = [];
+  state.currentProductId = null;
+  state.graphs.clear();
+  state.nodes = {};
+  state.result = null;
+  state.schedule = null;
+  state.decisions = {};
+  state.expanded = new Set(['r']);
+  saveSettings();
+  writeHash();
+  $('search').value = '';
+  showStatus(null);
+  renderPlan(state, planActions());
+  renderPlanBarSection();
+  renderPane();
+  $('summary').replaceChildren();
+  toast('已清空生产清单');
 }
 
 function removeProduct(id) {

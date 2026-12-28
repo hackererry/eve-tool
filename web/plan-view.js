@@ -123,16 +123,32 @@ export function renderPlan(state, actions) {
   });
   const names = state.result?.products ?? [];
   const totalVolume = state.products.reduce((sum, p) => sum + (Number(state.nodes[p.id]?.vol) || 0) * p.qty, 0);
+  // 注意 replaceChildren 会把 null 渲染成文字，先过滤掉
   box.replaceChildren(
-    h('div', { class: 'plan-head' }, h('strong', null, '生产清单'), h('span', { class: 'muted' }, '用顶部搜索框添加成品')),
-    ...rows,
-    h(
-      'div',
-      { class: 'plan-total' },
-      '本批总体积 ',
-      h('b', { class: 'plan-total-vol' }, fmtVol(totalVolume)),
-      names.length > 1 ? [' · 合计利润 ', h('b', { class: state.result.summary.profit >= 0 ? 'pos' : 'neg' }, fmtIsk(state.result.summary.profit))] : null,
-    ),
+    ...[
+      h(
+        'div',
+        { class: 'plan-head' },
+        h('strong', null, '生产清单'),
+        h(
+          'span',
+          { class: 'plan-head-actions' },
+          h('span', { class: 'muted' }, '用顶部搜索框添加成品'),
+          h('button', { type: 'button', class: 'btn btn-sm plan-clear', title: '移除生产清单里的全部成品', disabled: state.products.length === 0, onclick: () => actions.clear() }, '清空'),
+        ),
+      ),
+      rows.length ? null : h('p', { class: 'hint plan-empty' }, '生产清单为空，用顶部搜索框添加成品。'),
+      ...rows,
+      state.products.length
+        ? h(
+            'div',
+            { class: 'plan-total' },
+            '本批总体积 ',
+            h('b', { class: 'plan-total-vol' }, fmtVol(totalVolume)),
+            names.length > 1 ? [' · 合计利润 ', h('b', { class: state.result.summary.profit >= 0 ? 'pos' : 'neg' }, fmtIsk(state.result.summary.profit))] : null,
+          )
+        : null,
+    ].filter((node) => node != null),
   );
 }
 
