@@ -63,6 +63,12 @@ export function fmtQty(value) {
   return String(Number(value.toPrecision(3)));
 }
 
+/** 体积：m³，大数用万 / 亿缩写，小数保留有效数字（如矿物 0.01 m³）。 */
+export function fmtVol(value) {
+  if (!Number.isFinite(value)) return '—';
+  return Math.abs(value) >= 1e4 ? `${fmtIsk(value)} m³` : `${fmtQty(value)} m³`;
+}
+
 /** 单价：数值小时多显示几位小数。 */
 export function fmtUnit(value) {
   if (!Number.isFinite(value)) return '—';

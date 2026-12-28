@@ -1,5 +1,5 @@
 /** 各标签页的渲染。只把计算结果画到页面上，不保存状态；用户的操作通过 actions 回调交给 app.js。 */
-import { clamp, fmtDuration, fmtInt, fmtIsk, fmtPct, fmtQty, fmtSigned, fmtUnit, h } from './format.js';
+import { clamp, fmtDuration, fmtInt, fmtIsk, fmtPct, fmtQty, fmtSigned, fmtUnit, fmtVol, h } from './format.js';
 import { REFINE_FAMILIES } from './rules.js';
 import { sourceCandidates } from './refine.js';
 
@@ -117,6 +117,7 @@ export function renderSummary(container, result, nameOf = () => '') {
       one ? fmtIsk(one.unitCost) : '—',
       `${one ? `共 ${fmtQty(one.qty)} 件，合计 ${fmtIsk(one.totalCost)}` : `合计 ${fmtIsk(s.totalCost)}`}${s.excess > 0.005 ? `；含余料盈余 ${fmtIsk(s.excess)}（未抵成负成本）` : ''}`,
     ),
+    tile('成品总体积', fmtVol(s.totalVolume), one ? `单件 ${fmtVol(one.unitVolume)} × ${fmtQty(one.qty)} 件` : `${list.length} 种成品合计`),
     tile('单件净售价', one ? fmtIsk(one.sale.net / one.qty) : '—', one ? `市场卖一价 ${fmtUnit(one.marketUnit)}，已扣税费` : `合计 ${fmtIsk(s.sale.net)}`),
     tile('利润率', fmtPct(s.margin), '利润 ÷ 净售价'),
     tile('成本利润率', fmtPct(s.roi), '利润 ÷ 成本'),
@@ -129,7 +130,7 @@ export function renderSummary(container, result, nameOf = () => '') {
           { class: 'tile tile-wide' },
           h('div', { class: 'tile-label' }, '各成品'),
           table(
-            [['成品'], ['数量', true], ['单件成本', true], ['单件净售价', true], ['利润', true], ['利润率', true]],
+            [['成品'], ['数量', true], ['单件成本', true], ['单件净售价', true], ['体积', true], ['利润', true], ['利润率', true]],
             list.map((p) =>
               h(
                 'tr',
@@ -138,6 +139,7 @@ export function renderSummary(container, result, nameOf = () => '') {
                 h('td', { class: 'num' }, fmtQty(p.qty)),
                 h('td', { class: 'num' }, fmtIsk(p.unitCost)),
                 h('td', { class: 'num' }, p.sale.net > 0 ? fmtIsk(p.sale.net / p.qty) : '—'),
+                h('td', { class: 'num', title: `单件 ${fmtVol(p.unitVolume)}` }, fmtVol(p.totalVolume)),
                 h('td', { class: `num ${p.profit >= 0 ? 'pos' : 'neg'}` }, fmtSigned(p.profit, fmtIsk)),
                 h('td', { class: 'num' }, fmtPct(p.margin)),
               ),
@@ -290,23 +292,25 @@ export function renderRaw(container, result) {
     return;
   }
   const total = result.purchases.reduce((sum, p) => sum + p.cost, 0);
+  const totalVolume = result.purchases.reduce((sum, p) => sum + (p.volume ?? 0), 0);
   const largest = Math.max(...result.rawGroups.map((g) => g.cost), 0);
   const rank = new Map(RAW_ORDER.map((cls, i) => [cls, i]));
   const groups = [...result.rawGroups].sort((a, b) => (rank.get(a.cls) ?? 99) - (rank.get(b.cls) ?? 99) || b.cost - a.cost);
-  setContent(container, 
-    h('div', { class: 'pane-head' }, h('h2', null, '外购物料按类别'), h('span', { class: 'muted' }, `合计 ${fmtIsk(total, { compact: false })} ISK · ${result.purchases.length} 种。其中发明用的数据核心在成本构成里计入“发明（T2 蓝图）”`),
+  setContent(container,
+    h('div', { class: 'pane-head' }, h('h2', null, '外购物料按类别'), h('span', { class: 'muted' }, `合计 ${fmtIsk(total, { compact: false })} ISK · ${result.purchases.length} 种 · 总体积 ${fmtVol(totalVolume)}。其中发明用的数据核心在成本构成里计入“发明（T2 蓝图）”`),
     h('div', { class: 'bars' }, ...result.rawGroups.map((g) => barRow({ name: g.label, value: g.cost, max: largest, share: total > 0 ? g.cost / total : 0 }))),
     ...groups.map((g) =>
       h('div', { class: 'group' },
-        h('h3', null, g.label, h('span', { class: 'muted' }, `${g.items.length} 种 · ${fmtIsk(g.cost, { compact: false })}`)),
+        h('h3', null, g.label, h('span', { class: 'muted' }, `${g.items.length} 种 · ${fmtIsk(g.cost, { compact: false })} · 体积 ${fmtVol(g.volume ?? 0)}`)),
         table(
-          [['物品'], ['数量', true], ['单价', true], ['成本', true]],
+          [['物品'], ['数量', true], ['单价', true], ['成本', true], ['体积', true]],
           g.items.map((p) =>
             h('tr', null,
               h('td', null, h('span', { class: 'zh' }, p.zh || p.en), p.zh && p.zh !== p.en ? h('span', { class: 'en' }, p.en) : null),
               h('td', { class: 'num' }, fmtQty(p.qty)),
               h('td', { class: 'num' }, p.qty > 0 ? fmtUnit(p.cost / p.qty) : '—'),
               h('td', { class: 'num' }, fmtIsk(p.cost, { compact: false })),
+              h('td', { class: 'num', title: p.unitVolume != null ? `单件 ${fmtVol(p.unitVolume)}` : null }, fmtVol(p.volume ?? 0)),
             )),
         ),
       ))),

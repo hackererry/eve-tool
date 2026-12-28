@@ -1,5 +1,5 @@
 /** 生产清单（左侧）与工艺树标签页里的成品切换条。只渲染，不改状态；操作通过 actions 回调交给 app.js。 */
-import { fmtIsk, h } from './format.js';
+import { fmtIsk, fmtVol, h } from './format.js';
 import { activePlan } from './plans.js';
 
 /**
@@ -105,10 +105,16 @@ export function renderPlan(state, actions) {
     input.addEventListener('blur', () => {
       input.value = p.qty; // 没提交的输入直接还原，不影响计算
     });
+    const unitVolume = Number(state.nodes[p.id]?.vol) || 0;
     return h(
       'div',
       { class: `plan-row${active ? ' is-active' : ''}` },
-      h('button', { type: 'button', class: 'plan-name', title: '点击在工艺树里查看这个成品', onclick: () => actions.show(p.id, true) }, state.nodes[p.id]?.zh || state.nodes[p.id]?.en || `#${p.id}`),
+      h(
+        'div',
+        { class: 'plan-info' },
+        h('button', { type: 'button', class: 'plan-name', title: '点击在工艺树里查看这个成品', onclick: () => actions.show(p.id, true) }, state.nodes[p.id]?.zh || state.nodes[p.id]?.en || `#${p.id}`),
+        h('span', { class: 'plan-vol muted', title: '单件体积与这批成品的总体积（按 SDE 体积）' }, `${fmtVol(unitVolume)}/件 · 本批 ${fmtVol(unitVolume * (Number(input.value) || p.qty))}`),
+      ),
       input,
       h('button', { type: 'button', class: 'plan-apply', title: '应用数量（回车）', 'aria-label': '应用数量（回车）', onmousedown: (event) => event.preventDefault(), onclick: apply }, '✓'),
       h('span', { class: 'plan-unit' }, '×'),
@@ -116,12 +122,17 @@ export function renderPlan(state, actions) {
     );
   });
   const names = state.result?.products ?? [];
+  const totalVolume = state.products.reduce((sum, p) => sum + (Number(state.nodes[p.id]?.vol) || 0) * p.qty, 0);
   box.replaceChildren(
     h('div', { class: 'plan-head' }, h('strong', null, '生产清单'), h('span', { class: 'muted' }, '用顶部搜索框添加成品')),
     ...rows,
-    names.length > 1
-      ? h('div', { class: 'plan-total' }, '合计利润 ', h('b', { class: state.result.summary.profit >= 0 ? 'pos' : 'neg' }, fmtIsk(state.result.summary.profit)))
-      : null,
+    h(
+      'div',
+      { class: 'plan-total' },
+      '本批总体积 ',
+      h('b', { class: 'plan-total-vol' }, fmtVol(totalVolume)),
+      names.length > 1 ? [' · 合计利润 ', h('b', { class: state.result.summary.profit >= 0 ? 'pos' : 'neg' }, fmtIsk(state.result.summary.profit))] : null,
+    ),
   );
 }
 

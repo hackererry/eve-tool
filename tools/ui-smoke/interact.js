@@ -27,6 +27,11 @@
     check('成本指数已生效（安装费不为 0）', /安装费 [1-9]/.test(text(document.querySelector('#pane-tree tr.is-root .detail'))), text(document.querySelector('#pane-tree tr.is-root .detail')));
     check('页脚显示数据版本与价格来源', /SDE .+ · .+ · 价格 /.test(text($('data-note'))), text($('data-note')));
     check('地址栏记录了当前视图', /p=\d+/.test(location.hash), location.hash);
+    check(
+      '生产清单与汇总显示成品体积及清单总体积',
+      /m³\/件/.test(text($('plan'))) && /本批总体积 [\d.,]+( 万| 亿)? m³/.test(text(document.querySelector('#plan .plan-total'))) && /成品总体积/.test(text($('summary'))) && /m³/.test(text($('summary'))),
+      `${text(document.querySelector('#plan .plan-vol'))} / ${text(document.querySelector('#plan .plan-total'))} / ${text(document.querySelector('#summary'))?.slice(0, 60)}`,
+    );
 
     // 1) 搜索：输入后出现下拉结果，回车选中第一个会切换成品
     $('search').value = 'hobgoblin i';
@@ -87,6 +92,12 @@
       '原材料汇总列出自产行星产物各级',
       /自产行星产物（行星开发各级）/.test(text($('pane-raw'))) && rawPlanetGroups.length > 0 && /含下级成本/.test(text($('pane-raw'))),
       rawPlanetGroups.join(' | '),
+    );
+    const rawVolumeText = text($('pane-raw'));
+    check(
+      '原材料汇总列出外购物料体积与总体积',
+      /总体积 .+m³/.test(rawVolumeText) && /体积 .+m³/.test(rawVolumeText) && /物品数量单价成本体积/.test(rawVolumeText),
+      rawVolumeText.slice(0, 100),
     );
     const costPlanetText = text($('pane-cost'));
     check(

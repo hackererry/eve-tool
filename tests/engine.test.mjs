@@ -447,3 +447,21 @@ test('采购量或抵扣量超过挂单量时给出提示，采购价向加权�
   // 99 个余量远超买方的 10 个
   assert.deepEqual(result.summary.thinMarket.map((t) => t.id), [1]);
 });
+
+test('体积：成品单件 / 总体积与外购物料的体积小计', () => {
+  const nodes = { 1: item(1, { vol: 5, recipes: [manufacture([[2, 100]])] }), 2: item(2, { vol: 0.01 }) };
+  const prices = { 1: { sell: 20, buy: 18 }, 2: { sell: 10, buy: 8 } };
+  const result = run({ nodes, prices, adjusted: { 2: 10 }, settings: { productId: 1, qty: 3, mode: 'buy' } });
+  near(result.summary.unitVolume, 5);
+  near(result.summary.totalVolume, 15);
+  near(result.products[0].unitVolume, 5);
+  near(result.products[0].totalVolume, 15);
+  // 3 件成品 × 每件 90 个材料 = 270 个，每个 0.01 m³
+  near(result.purchases[0].unitVolume, 0.01);
+  near(result.purchases[0].volume, 2.7);
+  near(result.rawGroups[0].volume, 2.7);
+  // 没有体积字段的合成数据按 0 处理，不出现 NaN
+  const noVol = run({ ...SIMPLE, settings: { productId: 1, qty: 1, mode: 'buy' } });
+  assert.equal(noVol.summary.totalVolume, 0);
+  assert.equal(noVol.purchases[0].volume, 0);
+});

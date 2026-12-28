@@ -189,6 +189,11 @@ export function calculate(input) {
   };
   /** 采购单价：只看所选一侧的挂单。没有卖单就是买不到，不能拿买价来代替。 */
   const buyUnit = (id) => price(id, S.buySide);
+  /** 单件体积（m³），来自 SDE 的 type 体积；数据里没有时按 0 计。 */
+  const volumeOf = (id) => {
+    const v = Number(nodes[id]?.vol);
+    return Number.isFinite(v) && v > 0 ? v : 0;
+  };
   const adjusted = (id) => input.adjustedOf?.(id) ?? price(id, 'sell') ?? price(id, 'buy') ?? 0;
   const baseValue = (mats) => mats.reduce((sum, [id, qty]) => sum + qty * adjusted(id), 0);
   /** 原料在所选价位的挂单量；用于排除挂单量不够的原料 */
@@ -637,6 +642,7 @@ export function calculate(input) {
   const finalUnit = new Map();
   for (const plan of Object.values(plans)) for (const m of plan.materials) finalUnit.set(m.id, m.unit);
   const addPurchase = (id, qty, unit, cls) => {
+    const unitVolume = volumeOf(id);
     const entry = purchases.get(id) ?? {
       id,
       en: nodes[id]?.en ?? entries[id]?.n ?? `#${id}`,
@@ -644,9 +650,12 @@ export function calculate(input) {
       cls: cls ?? nodes[id]?.cls ?? 'other',
       qty: 0,
       cost: 0,
+      unitVolume,
+      volume: 0,
     };
     entry.qty += qty;
     entry.cost += qty * unit;
+    entry.volume += qty * unitVolume;
     purchases.set(id, entry);
   };
   // 按买一价抵扣的产物数量汇总，用于检查市场深度
@@ -757,8 +766,10 @@ export function calculate(input) {
     const profit = sale.net - totalCost + excess;
     const breakdown = costBreakdown(productRoot);
     breakdown.excess = excess;
+    const unitVolume = volumeOf(Number(id));
     return {
-      id: Number(id), qty: Number(qty), root: productRoot, totalCost, unitCost: totalCost / Number(qty), excess, sale, profit,
+      id: Number(id), qty: Number(qty), root: productRoot, totalCost, unitCost: totalCost / Number(qty), excess,
+      unitVolume, totalVolume: unitVolume * Number(qty), sale, profit,
       margin: sale.net > 0 ? profit / sale.net : 0, roi: totalCost > 0 ? profit / totalCost : 0, marketUnit: price(Number(id), 'sell'),
       breakdown,
     };
@@ -767,13 +778,15 @@ export function calculate(input) {
   const single = productSummaries.length === 1 ? productSummaries[0] : null;
   if (single) sale.unit = single.sale.unit; // 只有一个成品时，合计就是它自己
   const totalCost = productSummaries.reduce((sum, p) => sum + p.totalCost, 0);
+  const totalVolume = productSummaries.reduce((sum, p) => sum + p.totalVolume, 0);
   const excess = totals.excess;
   const profit = sale.net - totalCost + excess;
   const rawGroups = new Map();
   for (const p of purchases.values()) {
-    const group = rawGroups.get(p.cls) ?? { cls: p.cls, label: CLASS_LABELS[p.cls] ?? p.cls, items: [], cost: 0 };
+    const group = rawGroups.get(p.cls) ?? { cls: p.cls, label: CLASS_LABELS[p.cls] ?? p.cls, items: [], cost: 0, volume: 0 };
     group.items.push(p);
     group.cost += p.cost;
+    group.volume += p.volume;
     rawGroups.set(p.cls, group);
   }
   for (const group of rawGroups.values()) group.items.sort((a, b) => b.cost - a.cost);
@@ -790,6 +803,9 @@ export function calculate(input) {
       qty: single?.qty ?? null,
       totalCost,
       unitCost: single ? single.unitCost : null,
+      /** 成品体积（m³）：全部成品的合计与单件（只有一个成品时） */
+      totalVolume,
+      unitVolume: single ? single.unitVolume : null,
       /** 余料盈余：抵扣超过成本的部分（不计入成本，但计入利润） */
       excess,
       sale,
