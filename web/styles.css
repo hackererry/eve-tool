@@ -445,7 +445,7 @@ tfoot td { font-weight: 600; border-top: 1px solid var(--baseline); border-botto
   gap: 6px;
 }
 .plan-head { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; font-size: 12px; }
-.plan-row { display: grid; grid-template-columns: minmax(0, 1fr) 72px auto auto; align-items: center; gap: 6px; }
+.plan-row { display: grid; grid-template-columns: minmax(0, 1fr) 72px 26px auto 26px; align-items: center; gap: 6px; }
 .plan-name {
   min-width: 0;
   padding: 4px 8px;
@@ -466,6 +466,8 @@ tfoot td { font-weight: 600; border-top: 1px solid var(--baseline); border-botto
 .plan-total b { margin-left: 4px; }
 .plan-remove { width: 26px; height: 26px; padding: 0; border: 0; border-radius: 6px; background: none; color: var(--ink-2); font-size: 16px; line-height: 1; }
 .plan-remove:hover { background: var(--surface-hover); color: var(--ink); }
+.plan-apply { width: 26px; height: 26px; padding: 0; border: 0; border-radius: 6px; background: none; color: var(--accent); font-size: 14px; line-height: 1; }
+.plan-apply:hover { background: var(--surface-hover); color: var(--accent-strong); }
 .plan-bar { padding-bottom: 8px; }
 .plan-bar select { width: 100%; min-width: 0; }
 .plan-bar-actions { display: flex; flex-wrap: wrap; gap: 4px; }

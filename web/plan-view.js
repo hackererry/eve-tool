@@ -90,12 +90,27 @@ export function renderPlan(state, actions) {
     const active = p.id === state.currentProductId;
     const input = h('input', { type: 'number', min: 1, step: 1, 'aria-label': '生产数量' });
     input.value = p.qty;
-    input.addEventListener('input', () => actions.setQty(p.id, Number(input.value)));
+    // 输入过程中只改输入框本身，按回车或点 ✓ 才提交并重算，避免每输入一个数字就重建列表、丢焦点
+    const apply = () => {
+      const value = Math.floor(Number(input.value));
+      if (Number.isFinite(value) && value >= 1) actions.setQty(p.id, value);
+      else input.value = p.qty;
+    };
+    input.addEventListener('keydown', (event) => {
+      if (event.key === 'Enter') {
+        event.preventDefault();
+        apply();
+      }
+    });
+    input.addEventListener('blur', () => {
+      input.value = p.qty; // 没提交的输入直接还原，不影响计算
+    });
     return h(
       'div',
       { class: `plan-row${active ? ' is-active' : ''}` },
       h('button', { type: 'button', class: 'plan-name', title: '点击在工艺树里查看这个成品', onclick: () => actions.show(p.id, true) }, state.nodes[p.id]?.zh || state.nodes[p.id]?.en || `#${p.id}`),
       input,
+      h('button', { type: 'button', class: 'plan-apply', title: '应用数量（回车）', 'aria-label': '应用数量（回车）', onmousedown: (event) => event.preventDefault(), onclick: apply }, '✓'),
       h('span', { class: 'plan-unit' }, '×'),
       h('button', { type: 'button', class: 'plan-remove', title: '从清单里移除', 'aria-label': '从清单里移除', onclick: () => actions.remove(p.id) }, '×'),
     );
