@@ -14,9 +14,10 @@ const manufacture = (mats, extra = {}) => ({ k: 'manufacture', bp: 9000, out: 1,
 const reaction = (mats, extra = {}) => ({ k: 'reaction', bp: 8000, out: 200, time: 10800, mats, skills: [], maxRuns: 1000, tech: 0, bpo: true, ...extra });
 
 /** prices: id -> { sell, buy, sellVol?, buyVol?, sellWavg?, buyWavg? } */
-function run({ nodes, prices, adjusted = {}, settings, decisions, reprocess, structures, rigs, decryptors }) {
+function run({ nodes, prices, adjusted = {}, settings, decisions, reprocess, structures, rigs, decryptors, products }) {
   return calculate({
     productId: settings.productId,
+    products,
     nodes,
     reprocess: reprocess ?? { sources: {}, entries: {} },
     structures: structures ?? [],
@@ -327,6 +328,49 @@ test('行星开发：一路做到行星原料，原料按一级行星产物的�
   // 关税：P2 每周期 7200 × 5 + 400 × 80 = 68000；每个 P1 每周期 400 × 20（行星原料不缴税）
   const taxed = run({ nodes, prices, adjusted: { 40: 400 }, settings: { productId: 1, qty: 1, mode: 'make', pi: { p0Mode: 'market', p0Price: 0, taxRate: 0.1 } } });
   near(taxed.summary.breakdown.piTax, 0.1 * (0.2 * 68000 + 2 * 0.4 * 8000));
+
+  // 自产行星产物汇总：四级→一级顺序（这里只有二级、一级），数量 / 周期 / 成本与工艺树一致
+  assert.deepEqual(result.planetary.tiers.map((t) => t.cls), ['pi2', 'pi1']);
+  const [pi2Tier, pi1Tier] = result.planetary.tiers;
+  assert.equal(pi2Tier.label, '二级行星产物');
+  assert.equal(pi2Tier.items.length, 1);
+  assert.equal(pi2Tier.items[0].id, 40);
+  near(pi2Tier.items[0].qty, p2.qty);
+  near(pi2Tier.items[0].cycles, p2.detail.cycles);
+  near(pi2Tier.items[0].unitCost, p2.unitCost); // 含下级成本：8 × 300 + 8 × 600 = 7200
+  near(pi2Tier.items[0].cost, p2.cost);
+  near(pi2Tier.cost, p2.cost);
+  near(pi2Tier.ownCost, 0); // 没开行星税，本级没有新增成本
+  assert.equal(pi1Tier.label, '一级行星产物');
+  assert.equal(pi1Tier.items.length, 2);
+  const pi1ById = Object.fromEntries(pi1Tier.items.map((x) => [x.id, x]));
+  assert.equal(pi1ById[41].qty, 8);
+  near(pi1ById[41].cycles, 0.4); // 8 个 ÷ 每周期 20 个
+  near(pi1ById[41].cost, a.cost);
+  near(pi1ById[42].cost, b.cost);
+  near(pi1Tier.cost, a.cost + b.cost);
+  // 行星税计入各级的「本级新增」，各层合计等于成本构成里的行星关税
+  near(
+    taxed.planetary.tiers.reduce((sum, t) => sum + t.ownCost, 0),
+    taxed.summary.breakdown.piTax,
+  );
+  assert.ok(taxed.planetary.tiers.every((t) => t.ownCost > 0));
+
+  // 购买中间品模式：行星产物直接外购，不属于自产行星产物
+  const bought = run({ nodes, prices, adjusted: { 40: 400 }, settings: { productId: 1, qty: 1, mode: 'buy' } });
+  assert.deepEqual(bought.planetary.tiers, []);
+
+  // 多个成品一起算时，同一行星产物合并累计
+  const twice = run({
+    nodes,
+    prices,
+    adjusted: { 40: 400 },
+    settings: { productId: 1, qty: 1, mode: 'make' },
+    products: [{ id: 1, qty: 1 }, { id: 1, qty: 1 }],
+  });
+  const mergedPi1 = Object.fromEntries(twice.planetary.tiers.find((t) => t.cls === 'pi1').items.map((x) => [x.id, x]));
+  assert.equal(mergedPi1[41].qty, 16);
+  near(mergedPi1[41].cycles, 0.8);
 });
 
 test('只对最终选定的工艺树提示“没有市场价格”，备选方案里的缺价不算', () => {

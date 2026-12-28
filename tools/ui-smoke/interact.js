@@ -62,6 +62,18 @@
       check(`切换到“${name}”`, pane?.id === `pane-${id}` && pane.textContent.trim().length > 50 && location.hash.includes(`tab=${id}`), `${pane?.children.length} 个子元素`);
     }
     check('各标签页都没有把空值渲染成文字', !/\bnull\b|\bundefined\b/.test(text($('pane-cost')) + text($('pane-raw')) + text($('pane-refine'))), '');
+    const rawPlanetGroups = [...document.querySelectorAll('#pane-raw .group h3')].map((h) => text(h)).filter((name) => /行星产物/.test(name));
+    check(
+      '原材料汇总列出自产行星产物各级',
+      /自产行星产物（行星开发各级）/.test(text($('pane-raw'))) && rawPlanetGroups.length > 0 && /含下级成本/.test(text($('pane-raw'))),
+      rawPlanetGroups.join(' | '),
+    );
+    const costPlanetText = text($('pane-cost'));
+    check(
+      '成本构成列出 行星开发各级成本',
+      /行星开发各级成本/.test(costPlanetText) && /成本小计（含下级）/.test(costPlanetText) && /本级新增/.test(costPlanetText),
+      costPlanetText.slice(costPlanetText.indexOf('行星开发各级成本'), costPlanetText.indexOf('行星开发各级成本') + 80),
+    );
     check('提炼方案页列出三类矿物类产物', document.querySelectorAll('#pane-refine .group').length === 3, document.querySelectorAll('#pane-refine .group').length);
     const oreSelects = [...document.querySelectorAll('#pane-refine .ore-select')];
     check('提炼方案的矿石下拉框显示了当前选用的矿石', oreSelects.length > 0 && oreSelects.every((s) => s.selectedOptions[0]?.textContent.trim().length > 3), oreSelects.slice(0, 3).map((s) => s.selectedOptions[0]?.textContent.slice(0, 24)).join(' | '));

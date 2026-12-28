@@ -46,6 +46,39 @@ import { collectTasks } from './tasks.js';
 const FAMILY_KEYS = Object.keys(REFINE_FAMILIES);
 const MAX_PASSES = 8;
 const UNIT_TOLERANCE = 0.002;
+const PI_TIERS = ['pi4', 'pi3', 'pi2', 'pi1'];
+
+/** 汇总选中的工艺树里自产的行星开发产物（一级～四级），供原材料汇总与成本构成展示。 */
+function summarizePlanetary(roots) {
+  const byId = new Map();
+  for (const root of roots) {
+    walkPost(root, (n) => {
+      if (n.kind !== 'make' || n.detail?.activity !== 'pi' || !PI_TIERS.includes(n.cls)) return;
+      const entry = byId.get(n.id) ?? { id: n.id, zh: n.zh, en: n.en, cls: n.cls, qty: 0, cycles: 0, cost: 0, own: 0 };
+      entry.qty += n.qty;
+      entry.cycles += n.detail.cycles ?? 0;
+      entry.cost += n.cost;
+      entry.own += n.own; // PI 节点的 own 是行星税等本级新增成本
+      byId.set(n.id, entry);
+    });
+  }
+  const tiers = [];
+  for (const cls of PI_TIERS) {
+    const items = [...byId.values()]
+      .filter((x) => x.cls === cls)
+      .map((x) => ({ ...x, unitCost: x.qty > 0 ? x.cost / x.qty : 0 }));
+    if (!items.length) continue;
+    items.sort((a, b) => b.cost - a.cost || a.id - b.id);
+    tiers.push({
+      cls,
+      label: CLASS_LABELS[cls] ?? cls,
+      ownCost: items.reduce((sum, x) => sum + x.own, 0),
+      cost: items.reduce((sum, x) => sum + x.cost, 0),
+      items,
+    });
+  }
+  return { tiers };
+}
 
 /** 一个成品自己的成本构成：采购、提炼、安装费、发明、关税、抵扣、余料盈余。 */
 function costBreakdown(root) {
@@ -777,6 +810,8 @@ export function calculate(input) {
     rawGroups: [...rawGroups.values()].sort((a, b) => b.cost - a.cost),
     refinePlans: plans,
     refineYield: familyYield,
+    /** 自产的行星开发产物（四级→一级），每级含需求数量、周期、含下级成本与小计 */
+    planetary: summarizePlanetary(tree.roots),
     missing: [...missing].filter((id) => id != null && buyUnit(id) == null),
     settings: S,
     /** 供界面复用的估值函数，保证与计算口径一致 */

@@ -255,6 +255,34 @@ export function renderTree(container, result, { expanded, buySide, isPinned, tog
   ));
 }
 
+// ---- 行星开发各级产物 --------------------------------------------------------------
+/** 自产行星产物（四级→一级）按层级的表格；没有自产行星产物时返回空数组。 */
+function planetaryBlocks(result, { showOwn = false } = {}) {
+  const tiers = result.planetary?.tiers ?? [];
+  if (!tiers.length) return [];
+  const head = showOwn
+    ? [['产物'], ['需求数量', true], ['周期', true], ['单件成本', true], ['成本小计（含下级）', true], ['本级新增', true]]
+    : [['产物'], ['需求数量', true], ['周期', true], ['单件成本', true], ['成本小计（含下级）', true]];
+  return tiers.map((tier) =>
+    h('div', { class: 'group' },
+      h('h3', null, tier.label, h('span', { class: 'muted' }, `${tier.items.length} 种 · 含下级成本 ${fmtIsk(tier.cost, { compact: false })}${tier.ownCost > 0.005 ? ` · 本级新增 ${fmtIsk(tier.ownCost, { compact: false })}` : ''}`)),
+      table(
+        head,
+        tier.items.map((item) =>
+          h('tr', null,
+            h('td', null, h('span', { class: 'zh' }, item.zh || item.en), item.zh && item.zh !== item.en ? h('span', { class: 'en' }, item.en) : null),
+            h('td', { class: 'num' }, fmtQty(item.qty)),
+            h('td', { class: 'num' }, fmtQty(item.cycles)),
+            h('td', { class: 'num' }, item.qty > 0 ? fmtUnit(item.unitCost) : '—'),
+            h('td', { class: 'num' }, fmtIsk(item.cost, { compact: false })),
+            showOwn ? h('td', { class: 'num' }, fmtIsk(item.own, { compact: false })) : null,
+          ),
+        ),
+      ),
+      h('p', { class: 'hint' }, '成本小计含下级产物与 P0 行星原料采购，各层不重复相加；P0 行星原料列在外购清单里。'),
+    ));
+}
+
 // ---- 原材料汇总 -------------------------------------------------------------------
 export function renderRaw(container, result) {
   if (!result.rawGroups.length) {
@@ -282,6 +310,12 @@ export function renderRaw(container, result) {
             )),
         ),
       ))),
+    ...(result.planetary?.tiers?.length
+      ? [
+          h('div', { class: 'pane-head' }, h('h2', null, '自产行星产物（行星开发各级）'), h('span', { class: 'muted' }, '由行星开发自制，数量为各级产物的总需求')),
+          ...planetaryBlocks(result),
+        ]
+      : []),
   );
 }
 
@@ -438,5 +472,11 @@ export function renderCost(container, result, name) {
       ],
       [h('tr', null, h('td', null, '利润'), h('td', { class: 'num' }, fmtSigned(s.profit, (value) => fmtIsk(value, { compact: false }))))],
     ),
+    ...(result.planetary?.tiers?.length
+      ? [
+          h('div', { class: 'pane-head' }, h('h2', null, '行星开发各级成本'), h('span', { class: 'muted' }, '各级行星产物由行星开发自制时的数量与成本分解')),
+          ...planetaryBlocks(result, { showOwn: true }),
+        ]
+      : []),
   );
 }
