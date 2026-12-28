@@ -261,7 +261,9 @@ export function jobFee(eiv, costIndex, costMultiplier, taxRate, scc, alphaTax) {
  * @param {Array<[number, number]>} requiredSkills 任务要求的技能及等级
  */
 export function jobTimeMultiplier(skills, activity, requiredSkills = [], itemTimeSkills = null) {
-  let multiplier = 1 - 0.03 * (skills.advancedIndustry ?? 0);
+  // 高级工业理论需要工业理论 5 级：前置不够时即使传入了等级也不生效
+  const advancedIndustry = (skills.industry ?? 0) >= 5 ? (skills.advancedIndustry ?? 0) : 0;
+  let multiplier = 1 - 0.03 * advancedIndustry;
   if (activity === 'manufacturing') multiplier *= 1 - 0.04 * (skills.industry ?? 0);
   else if (activity === 'reaction') multiplier *= 1 - 0.04 * (skills.reactions ?? 0);
   else if (activity === 'copying') multiplier *= 1 - 0.05 * (skills.science ?? 0);
@@ -301,31 +303,46 @@ export const SKILL_IDS = {
 export const ENCRYPTION_SKILL_IDS = [23087, 21790, 23121, 21791, 3408, 52308, 55025];
 const GENERAL_SKILL_KEY = Object.fromEntries([...Object.entries(SKILL_IDS).map(([key, id]) => [id, key]), ...ENCRYPTION_SKILL_IDS.map((id) => [id, 'encryption'])]);
 
-/** 角色的技能项：key、名称与效果说明（数值来自 SDE 的技能加成属性）。 */
+/**
+ * 角色的技能项：key、名称与效果说明（数值来自 SDE 的技能加成属性）。
+ * requires 表示前置技能：前置等级不够时，该技能自动归零、界面上禁用选择。
+ */
 export const CHARACTER_SKILLS = [
   { key: 'industry', label: '工业理论', effect: '制造时间每级 −4%' },
-  { key: 'advancedIndustry', label: '高级工业理论', effect: '所有工业任务时间每级 −3%' },
+  { key: 'advancedIndustry', label: '高级工业理论', effect: '所有工业任务时间每级 −3%（需要工业理论 5 级）', requires: { key: 'industry', level: 5 } },
   { key: 'massProduction', label: '批量生产学', effect: '制造任务槽每级 +1' },
-  { key: 'advancedMassProduction', label: '高级量产技术', effect: '制造任务槽每级 +1，需要批量生产学 5 级' },
+  { key: 'advancedMassProduction', label: '高级量产技术', effect: '制造任务槽每级 +1，需要批量生产学 5 级', requires: { key: 'massProduction', level: 5 } },
   { key: 'reactions', label: '反应理论', effect: '反应时间每级 −4%' },
   { key: 'massReactions', label: '大规模反应理论', effect: '反应任务槽每级 +1' },
-  { key: 'advancedMassReactions', label: '高级大规模反应理论', effect: '反应任务槽每级 +1，需要大规模反应理论 5 级' },
+  { key: 'advancedMassReactions', label: '高级大规模反应理论', effect: '反应任务槽每级 +1，需要大规模反应理论 5 级', requires: { key: 'massReactions', level: 5 } },
   { key: 'science', label: '科学原理', effect: '蓝图拷贝时间每级 −5%' },
   { key: 'laboratoryOperation', label: '实验室运作理论', effect: '科学任务槽每级 +1' },
-  { key: 'advancedLaboratoryOperation', label: '高级实验室运作理论', effect: '科学任务槽每级 +1，需要实验室运作理论 5 级' },
+  { key: 'advancedLaboratoryOperation', label: '高级实验室运作理论', effect: '科学任务槽每级 +1，需要实验室运作理论 5 级', requires: { key: 'laboratoryOperation', level: 5 } },
   { key: 'encryption', label: '加密技术原理', effect: '发明成功率每级提高；做发明至少需要 1 级' },
   { key: 'specialist', label: '专业配方技能', effect: '各建造、工程、数据核心技能的平均等级：配方时间每级 −1%，并决定能否执行要求这些技能的任务' },
 ];
+
+/** 技能 key -> 前置要求。 */
+export const SKILL_PREREQUISITES = Object.fromEntries(CHARACTER_SKILLS.filter((s) => s.requires).map((s) => [s.key, s.requires]));
+
+/** 按前置技能自动调整：前置等级不够时，依赖它的高级技能归零。原地修改并返回 skills。 */
+export function applySkillPrerequisites(skills) {
+  for (const [key, req] of Object.entries(SKILL_PREREQUISITES)) {
+    if ((Number(skills[key]) || 0) > 0 && (Number(skills[req.key]) || 0) < req.level) skills[key] = 0;
+  }
+  return skills;
+}
 
 /** 新建一个满技能（全部 5 级）的角色。 */
 export function defaultCharacter(name) {
   return { id: `c${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`, name, skills: Object.fromEntries(CHARACTER_SKILLS.map((s) => [s.key, 5])) };
 }
 
-/** 规范化角色：技能等级取 0～5 的整数，缺的补 0。 */
+/** 规范化角色：技能等级取 0～5 的整数，缺的补 0；前置技能不够时自动把高级技能归零。 */
 export function normalizeCharacter(char) {
   const skills = {};
   for (const { key } of CHARACTER_SKILLS) skills[key] = clamp(Math.round(Number(char?.skills?.[key]) || 0), 0, 5);
+  applySkillPrerequisites(skills);
   return { id: char?.id ?? null, name: char?.name ?? '', skills };
 }
 

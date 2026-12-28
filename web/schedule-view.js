@@ -1,6 +1,6 @@
 /** 「任务安排」标签页：角色及其技能、按角色能力算出的整体收益、时间轴、每个角色的任务清单。 */
 import { fmtDuration, fmtIsk, fmtQty, h } from './format.js';
-import { CHARACTER_SKILLS, characterSlots, defaultCharacter } from './rules.js';
+import { CHARACTER_SKILLS, applySkillPrerequisites, characterSlots, defaultCharacter } from './rules.js';
 import { setContent, withTip } from './view.js';
 
 /** 任务类型 -> [名称, 样式类]。制造、反应、科学各用一种颜色，靠图例和提示区分。 */
@@ -31,13 +31,23 @@ function characterCard(char, index, characters, setCharacters) {
   const nameInput = h('input', { type: 'text', class: 'char-name', 'aria-label': '角色名称', maxlength: 24 });
   nameInput.value = char.name ?? '';
   nameInput.addEventListener('change', () => update({ name: nameInput.value }));
+  const skillLabel = Object.fromEntries(CHARACTER_SKILLS.map((s) => [s.key, s.label]));
   const skills = CHARACTER_SKILLS.map((s) => {
+    const req = s.requires;
+    const locked = !!req && (char.skills[req.key] ?? 0) < req.level;
+    const title = locked ? `${s.effect}（需要${skillLabel[req.key] ?? req.key} ${req.level} 级才能使用）` : s.effect;
     const select = h(
       'select',
-      { 'aria-label': s.label, onchange: () => update({ skills: { ...char.skills, [s.key]: Number(select.value) } }) },
-      ...[0, 1, 2, 3, 4, 5].map((n) => h('option', { value: n, selected: char.skills[s.key] === n ? true : null }, `${n} 级`)),
+      {
+        'aria-label': s.label,
+        disabled: locked,
+        title: locked ? title : null,
+        onchange: () => update({ skills: applySkillPrerequisites({ ...char.skills, [s.key]: Number(select.value) }) }),
+      },
+      ...[0, 1, 2, 3, 4, 5].map((n) => h('option', { value: n, selected: (locked ? 0 : char.skills[s.key]) === n ? true : null }, `${n} 级`)),
     );
-    return h('label', { class: 'char-skill', title: s.effect }, h('span', null, s.label), select);
+    if (locked) select.value = '0';
+    return h('label', { class: `char-skill${locked ? ' is-locked' : ''}`, title }, h('span', null, s.label), select);
   });
   const slots = characterSlots(char);
   return h(
@@ -46,7 +56,7 @@ function characterCard(char, index, characters, setCharacters) {
     h('div', { class: 'char-head' }, nameInput, h('span', { class: 'muted' }, POOLS.map(([key, label]) => `${label}槽 ${slots[key]}`).join(' · '))),
     h('div', { class: 'char-skills' }, ...skills),
     h('div', { class: 'char-actions' },
-      h('button', { type: 'button', class: 'btn btn-sm', onclick: () => update({ skills: Object.fromEntries(CHARACTER_SKILLS.map((s) => [s.key, 5])) }) }, '全部 5 级'),
+      h('button', { type: 'button', class: 'btn btn-sm', onclick: () => update({ skills: applySkillPrerequisites(Object.fromEntries(CHARACTER_SKILLS.map((s) => [s.key, 5]))) }) }, '全部 5 级'),
       h('button', { type: 'button', class: 'btn btn-sm', onclick: () => update({ skills: Object.fromEntries(CHARACTER_SKILLS.map((s) => [s.key, 0])) }) }, '全部 0 级'),
       h('button', { type: 'button', class: 'btn btn-sm', onclick: () => setCharacters([...characters, { ...char, id: undefined, name: `${char.name || `角色 ${index + 1}`} 副本` }]) }, '复制'),
       h('button', { type: 'button', class: 'btn btn-sm', disabled: characters.length > 1 ? null : true, onclick: () => setCharacters(characters.filter((c, i) => i !== index)) }, '删除'),

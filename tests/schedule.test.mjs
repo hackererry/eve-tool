@@ -212,3 +212,24 @@ test('引擎：工序时间取能做的角色里最快的；没人能做时标�
   assert.equal(nobody.products[0].root.children[0].detail.noCharacter, true); // 工业理论不到 5 级
   assert.equal(nobody.products[0].root.children[0].kind, 'make'); // 成本照常计算，只是排不进任务安排
 });
+
+test('高级技能的前置：基础技能不足时自动归零，时间加成也不生效', () => {
+  const base = defaultCharacter('x').skills;
+  const lowered = normalizeCharacter({ id: 'x', name: 'x', skills: { ...base, massProduction: 4, advancedMassProduction: 5 } });
+  assert.equal(lowered.skills.advancedMassProduction, 0);
+  assert.equal(characterSlots(lowered).manufacturing, 5); // 1 + 4 + 0
+  const noIndustry = normalizeCharacter({ id: 'y', name: 'y', skills: { ...base, industry: 3, advancedIndustry: 5 } });
+  assert.equal(noIndustry.skills.advancedIndustry, 0);
+  // 即使直接传原始技能对象，前置不足时高级工业理论的时间加成也不生效
+  near(jobTimeMultiplier({ industry: 3, advancedIndustry: 5 }, 'manufacturing', [], null), 1 - 0.04 * 3);
+
+  // 基础技能升回 5 级后高级技能可选，但不会自动恢复原来的等级（需手动点选）
+  const kept = normalizeCharacter({ id: 'z', name: 'z', skills: { ...base, massProduction: 5, advancedMassProduction: 0 } });
+  assert.equal(kept.skills.advancedMassProduction, 0);
+  assert.equal(characterSlots(kept).manufacturing, 6);
+  // 三个高级任务槽技能同样受前置约束
+  const slots = normalizeCharacter({ id: 'w', name: 'w', skills: { ...base, massProduction: 2, advancedMassProduction: 5, massReactions: 1, advancedMassReactions: 5, laboratoryOperation: 0, advancedLaboratoryOperation: 5 } });
+  assert.equal(slots.skills.advancedMassProduction, 0);
+  assert.equal(slots.skills.advancedMassReactions, 0);
+  assert.equal(slots.skills.advancedLaboratoryOperation, 0);
+});

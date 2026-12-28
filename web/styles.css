@@ -553,6 +553,7 @@ tfoot td { font-weight: 600; border-top: 1px solid var(--baseline); border-botto
   --series-3: #00a888; /* 科学 */
 }
 
+.char-skill.is-locked { opacity: 0.55; }
 .char-apply-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 8px 10px; border: 1px solid var(--border); border-radius: 8px; background: var(--surface); }
 .char-apply-bar .hint { flex: 1 1 260px; margin: 0; }
 .char-apply-bar.is-dirty { border-color: var(--warning); }

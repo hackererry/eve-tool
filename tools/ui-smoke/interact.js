@@ -301,12 +301,20 @@
       gbarBefore?.isConnected && document.querySelector('#pane-schedule .gbar') === gbarBefore && taskRowBefore?.isConnected && document.querySelector('#pane-schedule .task-list tbody tr') === taskRowBefore,
       `gbar connected=${gbarBefore?.isConnected}, taskRow connected=${taskRowBefore?.isConnected}`,
     );
+    const advSelect = document.querySelector('#pane-schedule .char-skill select[aria-label="高级量产技术"]');
+    check(
+      '降低基础技能后，依附的高级技能自动归零并禁用',
+      advSelect?.disabled === true && advSelect.value === '0' && document.querySelector('#pane-schedule .char-skill.is-locked') != null,
+      `disabled=${advSelect?.disabled}, value=${advSelect?.value}`,
+    );
     discardBtn().click();
     await sleep(300);
     check(
       '放弃修改后恢复已确认的技能与任务槽',
       document.querySelector('#pane-schedule .char-skill select[aria-label="批量生产学"]')?.value === '5' &&
         /制造槽 11 ·/.test(text(document.querySelector('#pane-schedule .char-head'))) &&
+        document.querySelector('#pane-schedule .char-skill select[aria-label="高级量产技术"]')?.disabled === false &&
+        document.querySelector('#pane-schedule .char-skill select[aria-label="高级量产技术"]')?.value === '5' &&
         applyBtn()?.disabled === true,
       text(document.querySelector('#pane-schedule .char-head')),
     );
