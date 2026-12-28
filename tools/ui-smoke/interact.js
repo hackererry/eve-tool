@@ -104,6 +104,41 @@
     await sleep(300);
     check('展开后表格仍不跳回顶部', Math.abs(document.querySelector('#pane-tree .table-wrap').scrollTop - 300) <= 2 && document.querySelectorAll('#pane-tree tbody tr').length === rowsBeforeFold, `scrollTop=${document.querySelector('#pane-tree .table-wrap').scrollTop}`);
 
+    // 5c) 整页滚动（模拟窄屏布局：.table-wrap 不限高）时折叠 / 展开同样不漂移
+    const narrowStyle = document.createElement('style');
+    narrowStyle.textContent = '.table-wrap { max-height: none !important; }';
+    document.head.append(narrowStyle);
+    window.scrollTo(0, 1600);
+    await sleep(100);
+    const pageRows = () => [...document.querySelectorAll('#pane-tree tbody tr')];
+    const pageFoldRow = pageRows().find((tr) => {
+      const top = tr.getBoundingClientRect().top;
+      return tr.querySelector('.twist[aria-expanded="true"]') && top > 40 && top < window.innerHeight - 80;
+    });
+    const pageFoldIndex = pageRows().indexOf(pageFoldRow);
+    const pageFoldName = text(pageFoldRow?.querySelector('.zh'));
+    const pageFoldTop = pageFoldRow?.getBoundingClientRect().top;
+    const pageFoldY = window.scrollY;
+    pageFoldRow?.querySelector('.twist')?.click();
+    await sleep(300);
+    const pageFolded = pageRows()[pageFoldIndex];
+    check(
+      '整页滚动时折叠后不漂移',
+      pageFoldRow != null && Math.abs(window.scrollY - pageFoldY) <= 2 && text(pageFolded?.querySelector('.zh')) === pageFoldName && Math.abs(pageFolded.getBoundingClientRect().top - pageFoldTop) <= 2,
+      `y ${pageFoldY}→${window.scrollY}, top ${pageFoldTop}→${pageFolded?.getBoundingClientRect().top}`,
+    );
+    pageFolded?.querySelector('.twist')?.click();
+    await sleep(300);
+    const pageExpanded = pageRows()[pageFoldIndex];
+    check(
+      '整页滚动时展开后不漂移',
+      Math.abs(window.scrollY - pageFoldY) <= 2 && text(pageExpanded?.querySelector('.zh')) === pageFoldName && Math.abs(pageExpanded.getBoundingClientRect().top - pageFoldTop) <= 2,
+      `y ${pageFoldY}→${window.scrollY}, top ${pageFoldTop}→${pageExpanded?.getBoundingClientRect().top}`,
+    );
+    narrowStyle.remove();
+    window.scrollTo(0, 0);
+    await sleep(100);
+
     // 6) 把一个“自动”制造的中间产物改成购买，再恢复
     const autoMake = [...document.querySelectorAll('#pane-tree .opt.is-on.is-auto')].find((b) => /^(制造|反应|行星)/.test(b.textContent));
     const rowOf = (name) => [...document.querySelectorAll('#pane-tree tbody tr')].find((tr) => tr.querySelector('.zh')?.textContent === name && tr.querySelector('.opt.is-on'));
