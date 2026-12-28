@@ -81,6 +81,24 @@ function buildSnapshot() {
       systems: sde.searchSystems('jita', 5),
       searchAll: sde.searchIndex.map((i) => ({ id: i.id, en: i.en, zh: i.zh, tech: i.tech })),
       lowIndex: { activity: 'manufacturing', stale: false, systems: lowIndex },
+      // 热门成品榜单快照：23783 近 7 天很热但 30 天一般，用来验证排序切换
+      hot: {
+        regionId: 10000002,
+        regionName: 'The Forge',
+        stationId: 60003760,
+        station: 'Jita 4-4',
+        generatedAt: '2026-12-28T10:00:00.000Z',
+        stale: false,
+        scanned: sde.searchIndex.length,
+        queried: 3,
+        failed: 0,
+        items: [
+          { id: 23783, zh: sde.name(23783), en: sde.type(23783)[0], cls: 'other', tech: 1, category: { id: 7, en: 'Module', zh: '装备' }, avg7: 20000, avg30: 1000, avgPrice30: 40000, sell: 41000, sellVol: 12000, buyVol: 8000, buyCount: 40 },
+          { id: 2454, zh: '地精灵 I', en: 'Hobgoblin I', cls: 'other', tech: 1, category: { id: 18, en: 'Drone', zh: '无人机' }, avg7: 9000, avg30: 7000, avgPrice30: 50000, sell: 52000, sellVol: 9000, buyVol: 5000, buyCount: 60 },
+          { id: 2456, zh: '地精灵 II', en: 'Hobgoblin II', cls: 'other', tech: 2, category: { id: 18, en: 'Drone', zh: '无人机' }, avg7: 5000, avg30: 4000, avgPrice30: 300000, sell: 305000, sellVol: 1200, buyVol: 800, buyCount: 30 },
+          { id: 587, zh: sde.name(587), en: sde.type(587)[0], cls: 'other', tech: 1, category: { id: 6, en: 'Ship', zh: '舰船' }, avg7: 127, avg30: 140, avgPrice30: 160000, sell: 162000, sellVol: 1848, buyVol: 49, buyCount: 3 },
+        ],
+      },
       provider: useRealPrices ? 'fuzzwork' : 'fake',
     },
   };

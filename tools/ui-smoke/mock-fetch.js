@@ -49,6 +49,7 @@
       });
     }
     if (route === 'GET /api/low-index') return answer(200, mock.lowIndex);
+    if (route === 'GET /api/hot-products') return answer(200, mock.hot);
     if (route === 'GET /api/sde/status') return answer(200, { state: 'idle', message: '', current: mock.meta.sde.release });
     console.error(`ui-smoke: 没有模拟的接口 ${route}`);
     return answer(404, { error: `mock 没有这个接口: ${route}` });

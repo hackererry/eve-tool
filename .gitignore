@@ -1,5 +1,5 @@
-# 本地生成数据（SDE 精简数据与价格缓存）
-data/
+# 本地生成的运行时数据（价格缓存、热门榜单等）
+data/cache/
 
 # 本地工具与编辑器的个人配置
 .claude/settings.local.json

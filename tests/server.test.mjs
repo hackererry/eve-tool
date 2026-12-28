@@ -224,3 +224,40 @@ test('上游出错时返回 502 并记录日志，非法参数返回 400', { ski
   assert.equal(logs.length, 1);
   assert.match(logs[0], /请求处理出错 GET \/api\/prices/);
 });
+
+test('热门成品接口：返回榜单、透传 refresh，未启用时 503，上游出错 502', { skip: skipReason }, async () => {
+  const calls = [];
+  const ranking = {
+    regionId: 10000002,
+    regionName: 'The Forge',
+    stationId: 60003760,
+    station: 'Jita 4-4',
+    generatedAt: '2026-12-28T10:00:00.000Z',
+    stale: false,
+    scanned: 2,
+    queried: 1,
+    failed: 0,
+    items: [{ id: 2456, zh: '地精灵 II', en: 'Hobgoblin II', avg7: 10, avg30: 8 }],
+  };
+  const hot = {
+    async ranking(options) {
+      calls.push(options.refresh);
+      return ranking;
+    },
+  };
+  const market = fakeMarket(() => ({ manufacturing: 0.1, reaction: 0.01, invention: 0.02, copying: 0.03 }));
+  const handle = createHandler({ sde, market, hot });
+  const res = await request(handle, 'GET', '/api/hot-products');
+  assert.equal(res.status, 200);
+  assert.deepEqual(res.json, ranking);
+  await request(handle, 'GET', '/api/hot-products?refresh=1');
+  assert.deepEqual(calls, [false, true]);
+
+  const failing = createHandler({ sde, market, hot: { async ranking() { throw new Error('上游不可用'); } }, logger: () => {} });
+  const failed = await request(failing, 'GET', '/api/hot-products');
+  assert.equal(failed.status, 502);
+  assert.equal(failed.json.error, '上游不可用');
+
+  const { handle: noHot } = setup();
+  assert.equal((await request(noHot, 'GET', '/api/hot-products')).status, 503);
+});

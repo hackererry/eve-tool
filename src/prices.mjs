@@ -70,7 +70,7 @@ function summarizeOrders(orders) {
   return { best: valid[0]?.price ?? null, percentile: percentile ?? valid[0]?.price ?? null, weightedAverage, volume: total };
 }
 
-async function get(url, { timeout = 60_000, retries = 3 } = {}) {
+export async function get(url, { timeout = 60_000, retries = 3 } = {}) {
   let lastErr;
   for (let attempt = 1; attempt <= retries; attempt++) {
     try {
@@ -98,7 +98,7 @@ function expiryFrom(res, fallbackTtlMs, minTtlMs, maxTtlMs) {
   return Number.isFinite(header) ? Math.min(base + maxTtlMs, Math.max(base + minTtlMs, header)) : base + fallbackTtlMs;
 }
 
-async function pool(items, limit, worker) {
+export async function pool(items, limit, worker) {
   const results = new Array(items.length);
   let next = 0;
   const runners = Array.from({ length: Math.min(limit, items.length) }, async () => {
@@ -109,6 +109,27 @@ async function pool(items, limit, worker) {
   });
   await Promise.all(runners);
   return results;
+}
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/**
+ * 从 fuzzwork 聚合接口取一组物品在指定枢纽空间站的当前挂单数据，每包最多 150 个物品。
+ * @returns {Promise<Map<number, {row:object, expiresAt:number}>>} row 为接口返回的原始行（含 sell / buy 统计）
+ */
+export async function fuzzworkAggregates(hub, ids, { concurrency = 3, delayMs = 0 } = {}) {
+  const unique = [...new Set(ids.map(Number).filter(Number.isInteger))];
+  const chunks = [];
+  for (let i = 0; i < unique.length; i += FUZZWORK_CHUNK) chunks.push(unique.slice(i, i + FUZZWORK_CHUNK));
+  const out = new Map();
+  await pool(chunks, concurrency, async (chunk) => {
+    if (delayMs > 0) await sleep(delayMs);
+    const res = await get(`${FUZZWORK_AGGREGATES}?station=${hub.stationId}&types=${chunk.join(',')}`);
+    const json = await res.json();
+    const expiresAt = expiryFrom(res, 10 * 60_000, 60_000, 60 * 60_000);
+    for (const [id, row] of Object.entries(json)) out.set(Number(id), { row, expiresAt });
+  });
+  return out;
 }
 
 export class MarketDataService {
@@ -263,30 +284,23 @@ export class MarketDataService {
     yield {
       name: 'fuzzwork',
       run: async (ids) => {
-        const chunks = [];
-        for (let i = 0; i < ids.length; i += FUZZWORK_CHUNK) chunks.push(ids.slice(i, i + FUZZWORK_CHUNK));
+        const results = await fuzzworkAggregates(hub, ids);
         const fetched = new Map();
-        const results = await pool(chunks, 3, async (chunk) => {
-          const res = await get(`${FUZZWORK_AGGREGATES}?station=${hub.stationId}&types=${chunk.join(',')}`);
-          return { json: await res.json(), expiresAt: expiryFrom(res, 10 * 60_000, 60_000, 60 * 60_000) };
-        });
-        for (const { json, expiresAt } of results) {
-          for (const [id, row] of Object.entries(json)) {
-            const entry = MarketDataService.makeEntry(
-              {
-                sell: row.sell?.min,
-                sellP5: row.sell?.percentile,
-                sellWavg: row.sell?.weightedAverage,
-                buy: row.buy?.max,
-                buyP95: row.buy?.percentile,
-                buyWavg: row.buy?.weightedAverage,
-                sellVol: row.sell?.volume,
-                buyVol: row.buy?.volume,
-              },
-              expiresAt,
-            );
-            if (entry) fetched.set(Number(id), entry);
-          }
+        for (const [id, { row, expiresAt }] of results) {
+          const entry = MarketDataService.makeEntry(
+            {
+              sell: row.sell?.min,
+              sellP5: row.sell?.percentile,
+              sellWavg: row.sell?.weightedAverage,
+              buy: row.buy?.max,
+              buyP95: row.buy?.percentile,
+              buyWavg: row.buy?.weightedAverage,
+              sellVol: row.sell?.volume,
+              buyVol: row.buy?.volume,
+            },
+            expiresAt,
+          );
+          if (entry) fetched.set(id, entry);
         }
         if (!fetched.size && ids.length) throw new Error('聚合接口没有返回任何价格');
         return fetched;

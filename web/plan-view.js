@@ -1,5 +1,87 @@
 /** 生产清单（左侧）与工艺树标签页里的成品切换条。只渲染，不改状态；操作通过 actions 回调交给 app.js。 */
 import { fmtIsk, h } from './format.js';
+import { activePlan } from './plans.js';
+
+/**
+ * 左侧的方案栏：选择、保存、另存为、重命名、删除、导入、导出本地保存的方案。
+ * state.planEdit 为 { mode: 'saveAs' | 'rename', value } 时在栏内展开名称输入框。
+ */
+export function renderPlanBar(container, state, actions) {
+  const store = state.plans;
+  const active = activePlan(store);
+  const select = h(
+    'select',
+    { id: 'plan-select', 'aria-label': '当前方案', title: '切换方案', onchange: () => actions.select(select.value || null) },
+    h('option', { value: '' }, '未保存的方案'),
+    ...store.plans.map((plan) => h('option', { value: plan.id }, plan.name)),
+  );
+  select.value = store.activeId ?? '';
+  if (!store.activeId) select.selectedIndex = 0;
+
+  const button = (label, title, onclick, disabled = false) =>
+    h('button', { type: 'button', class: 'btn btn-sm', title, disabled, onclick }, label);
+
+  const fileInput = h('input', {
+    type: 'file',
+    accept: '.json,application/json',
+    hidden: true,
+    'aria-hidden': 'true',
+    onchange: () => {
+      const file = fileInput.files?.[0];
+      fileInput.value = '';
+      if (file) actions.import(file);
+    },
+  });
+
+  let editRow = null;
+  if (state.planEdit) {
+    const mode = state.planEdit.mode;
+    const input = h('input', {
+      id: 'plan-name-input',
+      type: 'text',
+      maxlength: '60',
+      placeholder: '方案名称',
+      'aria-label': '方案名称',
+      onkeydown: (event) => {
+        if (event.key === 'Enter') confirm();
+        else if (event.key === 'Escape') actions.cancelEdit();
+      },
+    });
+    input.value = state.planEdit.value ?? '';
+    const confirm = () => {
+      const name = input.value.trim();
+      if (!name) {
+        input.focus();
+        return;
+      }
+      if (mode === 'rename') actions.rename(name);
+      else actions.saveAs(name);
+    };
+    editRow = h(
+      'div',
+      { class: 'plan-edit' },
+      input,
+      h('button', { type: 'button', class: 'btn btn-sm', onclick: confirm }, '确定'),
+      h('button', { type: 'button', class: 'btn btn-sm', onclick: () => actions.cancelEdit() }, '取消'),
+    );
+  }
+
+  container.replaceChildren(
+    h('div', { class: 'plan-head' }, h('strong', null, '方案'), h('span', { class: 'muted' }, active ? '改动自动保存' : '未保存到方案库')),
+    select,
+    editRow,
+    h(
+      'div',
+      { class: 'plan-bar-actions' },
+      button(active ? '另存为' : '保存为方案', active ? '把当前状态另存为一个新方案' : '把当前状态保存为一个命名方案', () => actions.edit('saveAs')),
+      button('重命名', '重命名当前方案', () => actions.edit('rename'), !active),
+      button('删除', '删除当前方案（当前页面内容保留，变为未保存状态）', () => actions.remove(), !active),
+      button('导出', '把当前方案导出为 JSON 文件', () => actions.export(), !active),
+      button('导入', '从 JSON 文件导入方案', () => fileInput.click()),
+      fileInput,
+    ),
+  );
+}
 
 /** 左侧的生产清单：每个成品一行，可以改数量、移除，点名称在工艺树里查看它。 */
 export function renderPlan(state, actions) {

@@ -12,6 +12,7 @@ import { createServer } from 'node:http';
 import { dirname, extname, join, normalize, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { importSde } from '../tools/import-sde.mjs';
+import { HotProductsService } from './hot.mjs';
 import { HUBS, MarketDataService } from './prices.mjs';
 import { Sde } from './sde.mjs';
 
@@ -114,12 +115,13 @@ function listen(server, host, port) {
  * @param {object} args
  * @param {Sde} args.sde 已加载的 SDE
  * @param {MarketDataService} args.market 市场数据
+ * @param {HotProductsService} [args.hot] 热门成品榜单
  * @param {object[]} [args.hubs] 贸易枢纽列表
  * @param {Function} [args.runImport] 执行 SDE 更新的函数（测试时可替换）
  * @param {Function} [args.logger] 日志函数
  * @returns {(req:import('node:http').IncomingMessage, res:import('node:http').ServerResponse) => Promise<void>}
  */
-export function createHandler({ sde, market, hubs = HUBS, runImport = importSde, logger = () => {} }) {
+export function createHandler({ sde, market, hot = null, hubs = HUBS, runImport = importSde, logger = () => {} }) {
   const sdeJob = { state: 'idle', message: '' };
   const hubById = new Map(hubs.map((h) => [h.id, h]));
   for (const hub of hubs) hub.systemId = sde.systems.find((s) => s[1] === hub.systemName)?.[0] ?? null;
@@ -181,6 +183,9 @@ export function createHandler({ sde, market, hubs = HUBS, runImport = importSde,
       const systemId = intParam(url.searchParams.get('system'), 'system');
       if (!sde.systemById.has(systemId)) throw new HttpError(404, '未知星系');
       sendJson(res, 200, { systemId, ...(await market.indicesFor(systemId, { refresh: url.searchParams.get('refresh') === '1' })) });
+    } else if (routeKey === 'GET /api/hot-products') {
+      if (!hot) throw new HttpError(503, '热门成品服务未启用');
+      sendJson(res, 200, await hot.ranking({ refresh: url.searchParams.get('refresh') === '1' }));
     } else if (routeKey === 'GET /api/sde/status') {
       sendJson(res, 200, { ...sdeJob, current: sde.meta.release, importedAt: sde.meta.importedAt });
     } else if (routeKey === 'POST /api/sde/update') {
@@ -226,7 +231,8 @@ async function main() {
   const market = new MarketDataService({ cacheDir: join(DATA_DIR, 'cache') });
   log(`SDE ${sde.meta.release} 已加载：${sde.meta.counts.blueprints} 张蓝图，${sde.meta.counts.pi} 个行星配方，${sde.meta.counts.reprocess} 种可提炼原料`);
 
-  const handle = createHandler({ sde, market, logger: log });
+  const hot = new HotProductsService({ sde, cacheDir: join(DATA_DIR, 'cache') });
+  const handle = createHandler({ sde, market, hot, logger: log });
   const server = createServer((req, res) => void handle(req, res));
 
   const port = await listen(server, args.host, args.port);

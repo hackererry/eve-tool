@@ -25,12 +25,14 @@
       <label class="inline-field">贸易枢纽
         <select id="hub" aria-label="贸易枢纽"></select>
       </label>
+      <button id="hot-btn" class="btn" type="button" title="Jita 热门成品：按近 7 / 30 天日均销量排行">热门成品</button>
       <button id="refresh" class="btn" type="button" title="忽略缓存，重新获取市场价格与星系成本指数">刷新价格</button>
     </div>
   </header>
 
   <main class="layout">
     <div class="sidebar">
+      <section class="plan plan-bar" id="plan-bar" aria-label="方案"></section>
       <section class="plan" id="plan" aria-label="生产清单"></section>
       <aside class="settings" id="settings" aria-label="计算设置"></aside>
     </div>
@@ -63,6 +65,7 @@
     </section>
   </main>
 
+  <div id="hot-panel" class="hot-overlay" hidden></div>
   <div id="tooltip" class="tooltip" role="tooltip" hidden></div>
   <div id="toast" class="toast" hidden></div>
   <script type="module" src="/app.js"></script>

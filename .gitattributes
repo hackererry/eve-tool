@@ -7,3 +7,6 @@
 *.png binary
 *.jpg binary
 *.woff2 binary
+
+# 精简 SDE 是自动生成的大 JSON，不做文本 diff、不计入语言统计
+data/sde/*.json linguist-generated=true -diff

@@ -5,7 +5,25 @@ import { defaultCharacter, defaultSettings, estimateFill, mergeSettings, normali
 import { planSchedule } from './schedule.js';
 import { createSettingsForm } from './settings-form.js';
 import { initTooltip, renderCost, renderRaw, renderRefine, renderSummary, renderTree } from './view.js';
-import { renderPlan, renderProductPicker } from './plan-view.js';
+import { renderPlan, renderPlanBar, renderProductPicker } from './plan-view.js';
+import { renderHotPanel } from './hot-view.js';
+import {
+  activePlan,
+  createPlan,
+  deletePlan,
+  emptyStore,
+  loadPlanStore,
+  normalizeDecisions,
+  normalizePlanData,
+  normalizeSystem,
+  parsePlanJson,
+  renamePlan,
+  selectPlan,
+  serializePlan,
+  snapshotState,
+  updatePlan,
+  writePlanStore,
+} from './plans.js';
 import { renderSchedule } from './schedule-view.js';
 
 const $ = (id) => document.getElementById(id);
@@ -41,6 +59,12 @@ const state = {
   result: null,
   searchActive: 0,
   searchItems: [],
+  /** 本地保存的方案库（见 plans.js） */
+  plans: emptyStore(),
+  /** 方案栏里的名称输入状态：{ mode: 'saveAs' | 'rename', value } */
+  planEdit: null,
+  /** 热门成品排行榜面板 */
+  hot: { open: false, loading: false, error: null, data: null, view: 'category', sort: 'avg7', category: '', tech: '' },
 };
 let form = null;
 
@@ -138,6 +162,8 @@ function loadSettings() {
       if (Array.isArray(saved.products)) {
         state.products = saved.products.map((p) => ({ id: Number(p.id), qty: Math.max(1, Number(p.qty) || 1) })).filter((p) => Number.isInteger(p.id) && p.id > 0);
       }
+      state.decisions = normalizeDecisions(saved.decisions);
+      if (saved.system) state.system = normalizeSystem(saved.system);
     }
   } catch {
     /* 隐私模式或禁用存储时使用默认设置 */
@@ -166,16 +192,24 @@ function setCharacters(characters) {
   } catch {
     /* 存不下就算了 */
   }
+  saveSettings();
   recalc();
 }
 
-const saveSettings = debounce(() => {
+/** 立即把当前状态写入浏览器本地存储：单个自动保存状态，以及有活动方案时自动更新该方案。 */
+function persistNow() {
   try {
-    localStorage.setItem(STORAGE_KEY, JSON.stringify({ settings: state.settings, hubId: state.hubId, products: state.products }));
+    localStorage.setItem(STORAGE_KEY, JSON.stringify({ settings: state.settings, hubId: state.hubId, products: state.products, decisions: state.decisions, system: state.system }));
   } catch {
     /* 存不下就算了，不影响使用 */
   }
-}, 300);
+  if (state.plans.activeId) {
+    state.plans = updatePlan(state.plans, state.plans.activeId, snapshotState(state));
+    writePlanStore(state.plans);
+  }
+}
+
+const saveSettings = debounce(persistNow, 300);
 
 // ---- 计算 -----------------------------------------------------------------------
 function recalc() {
@@ -205,6 +239,7 @@ function recalc() {
   renderStatus(result);
   renderSummary($('summary'), result, (id) => state.nodes[id]?.zh || state.nodes[id]?.en || `#${id}`);
   renderPlan(state, planActions());
+  renderPlanBarSection();
   renderProductPicker($('product-picker'), state, planActions());
   renderPane();
 }
@@ -231,7 +266,7 @@ function renderPane() {
       isPinned: (id) => state.decisions[id] != null,
       toggle: (key) => void (state.expanded.has(key) ? state.expanded.delete(key) : state.expanded.add(key), renderPane()),
       choose,
-      reset: (node) => void (delete state.decisions[node.id], form.refresh(), recalc()),
+      reset: (node) => void (delete state.decisions[node.id], form.refresh(), saveSettings(), recalc()),
     });
   } else if (state.tab === 'raw') renderRaw($('pane-raw'), result);
   else if (state.tab === 'refine') {
@@ -266,6 +301,139 @@ function planActions() {
   return { add: (id) => void addProduct(id), setQty: setProductQty, remove: removeProduct, show: showProduct };
 }
 
+// ---- 方案管理（本地存储，见 plans.js） ------------------------------------------------
+function defaultExpanded() {
+  return new Set(['r', ...'0123456789'.split('')]);
+}
+
+const systemLabel = (system) => (system ? (system.zh && system.zh !== system.en ? `${system.zh} ${system.en}` : system.en) : '');
+
+function renderPlanBarSection() {
+  renderPlanBar($('plan-bar'), state, planBarActions());
+}
+
+function planBarActions() {
+  return {
+    select: (id) => switchPlan(id),
+    saveAs: (name) => savePlanAs(name),
+    rename: (name) => renameActivePlan(name),
+    remove: () => deleteActivePlan(),
+    export: () => exportActivePlan(),
+    import: (file) => void importPlanFile(file),
+    edit: (mode) => openPlanEdit(mode),
+    cancelEdit: () => {
+      state.planEdit = null;
+      renderPlanBarSection();
+    },
+  };
+}
+
+/** 把一份方案数据写入页面状态（不取价、不计算；调用方随后调用 loadProducts）。 */
+function applyStateData(data) {
+  const normalized = normalizePlanData(data, state.meta);
+  // 原地替换设置内容，保住设置面板持有的 settings 引用
+  for (const key of Object.keys(state.settings)) delete state.settings[key];
+  Object.assign(state.settings, normalized.settings);
+  state.products = normalized.products.length ? normalized.products : [{ id: DEFAULT_PRODUCT, qty: 1 }];
+  state.hubId = normalized.hubId;
+  state.system = normalized.system;
+  state.decisions = normalized.decisions;
+  state.characters = normalized.characters;
+  state.currentProductId = state.products.some((p) => p.id === normalized.currentProductId) ? normalized.currentProductId : state.products[0].id;
+  state.expanded = defaultExpanded();
+  state.graphs.clear();
+  $('hub').value = state.hubId;
+  form?.refresh();
+  form?.setIndices(state.settings.costIndex);
+  form?.setSystem(systemLabel(state.system));
+  renderPlanBarSection();
+}
+
+function openPlanEdit(mode) {
+  const active = activePlan(state.plans);
+  if (mode === 'rename' && !active) return;
+  const value = mode === 'rename' ? active.name : active ? `${active.name} 副本` : `方案 ${state.plans.plans.length + 1}`;
+  state.planEdit = { mode, value };
+  renderPlanBarSection();
+  const input = $('plan-name-input');
+  input?.focus();
+  input?.select();
+}
+
+function switchPlan(id) {
+  if ((state.plans.activeId ?? null) === (id ?? null)) return;
+  persistNow();
+  state.plans = selectPlan(state.plans, id);
+  writePlanStore(state.plans);
+  state.planEdit = null;
+  const plan = activePlan(state.plans);
+  if (!plan) {
+    renderPlanBarSection();
+    toast('已切换到未保存的方案：改动不会写入方案库');
+    return;
+  }
+  applyStateData(plan.data);
+  void loadProducts();
+  toast(`已切换到方案「${plan.name}」`);
+}
+
+function savePlanAs(name) {
+  state.planEdit = null;
+  state.plans = createPlan(state.plans, name, snapshotState(state));
+  writePlanStore(state.plans);
+  renderPlanBarSection();
+  toast(`已保存方案「${activePlan(state.plans)?.name ?? name}」`);
+}
+
+function renameActivePlan(name) {
+  const id = state.plans.activeId;
+  if (!id) return;
+  state.planEdit = null;
+  state.plans = renamePlan(state.plans, id, name);
+  writePlanStore(state.plans);
+  renderPlanBarSection();
+  toast(`已重命名为「${activePlan(state.plans)?.name ?? name}」`);
+}
+
+function deleteActivePlan() {
+  const plan = activePlan(state.plans);
+  if (!plan) return;
+  state.planEdit = null;
+  state.plans = deletePlan(state.plans, plan.id);
+  writePlanStore(state.plans);
+  renderPlanBarSection();
+  toast(`已删除方案「${plan.name}」，当前内容保留为未保存状态`);
+}
+
+function exportActivePlan() {
+  const plan = activePlan(state.plans);
+  if (!plan) return;
+  const json = serializePlan({ ...plan, data: snapshotState(state) });
+  const url = URL.createObjectURL(new Blob([json], { type: 'application/json' }));
+  const link = h('a', { href: url, download: `${plan.name.replace(/[\\/:*?"<>|]/g, '_')}.json` });
+  document.body.append(link);
+  link.click();
+  link.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+  toast(`已导出方案「${plan.name}」`);
+}
+
+async function importPlanFile(file) {
+  try {
+    const { name, data } = parsePlanJson(await file.text(), state.meta);
+    persistNow();
+    state.plans = createPlan(state.plans, name, data);
+    writePlanStore(state.plans);
+    const plan = activePlan(state.plans);
+    state.planEdit = null;
+    applyStateData(plan.data);
+    await loadProducts();
+    toast(`已导入方案「${plan.name}」`);
+  } catch (err) {
+    toast(`导入失败：${err.message}`, { error: true });
+  }
+}
+
 function choose(node, option) {
   // 矿物类产物是提炼还是购买，按整类统一决定
   if (node.family) {
@@ -285,6 +453,7 @@ function choose(node, option) {
     decision.src = option.src;
   }
   state.decisions[node.id] = decision;
+  saveSettings();
   recalc();
 }
 
@@ -420,6 +589,67 @@ async function refreshPrices() {
   }
 }
 
+// ---- 热门成品排行榜 ----------------------------------------------------------------
+function renderHotPanelSection() {
+  renderHotPanel($('hot-panel'), state, hotActions());
+}
+
+function hotActions() {
+  return {
+    close: () => closeHotPanel(),
+    refresh: () => void fetchHot(true),
+    view: (mode) => {
+      state.hot.view = mode === 'all' ? 'all' : 'category';
+      renderHotPanelSection();
+    },
+    sort: (field) => {
+      state.hot.sort = field;
+      renderHotPanelSection();
+    },
+    category: (value) => {
+      state.hot.category = value;
+      renderHotPanelSection();
+    },
+    tech: (value) => {
+      state.hot.tech = value;
+      renderHotPanelSection();
+    },
+    add: (id) => void addFromHot(id),
+  };
+}
+
+function openHotPanel() {
+  state.hot.open = true;
+  renderHotPanelSection();
+  if (!state.hot.data && !state.hot.loading) void fetchHot(false);
+}
+
+function closeHotPanel() {
+  if (!state.hot.open) return;
+  state.hot.open = false;
+  renderHotPanelSection();
+}
+
+async function fetchHot(refresh) {
+  state.hot.loading = true;
+  state.hot.error = null;
+  renderHotPanelSection();
+  try {
+    state.hot.data = await api(`/api/hot-products${refresh ? '?refresh=1' : ''}`);
+  } catch (err) {
+    state.hot.error = err.message;
+  } finally {
+    state.hot.loading = false;
+    renderHotPanelSection();
+  }
+}
+
+async function addFromHot(id) {
+  closeHotPanel();
+  await addProduct(id);
+  toast(`${nameOf(id)} 已加入生产清单`);
+}
+
 // ---- 搜索 -------------------------------------------------------------------------
 function renderSearch() {
   const box = $('search-results');
@@ -522,13 +752,19 @@ async function boot() {
     showStatus(`无法连接本地服务：${err.message}`, true);
     return;
   }
-  loadSettings();
-  loadCharacters();
+  // 优先恢复方案库里的活动方案；没有方案时沿用旧的单一自动保存状态
+  state.plans = loadPlanStore();
+  const savedPlan = activePlan(state.plans);
+  if (savedPlan) applyStateData(savedPlan.data);
+  else {
+    loadSettings();
+    loadCharacters();
+  }
   // 地址栏里的 #p=成品x数量&tab=标签页&mode=模式：刷新后保持原来的视图，也方便把某个计算发给别人
   const initial = readHash();
   if (initial.products.length) state.products = initial.products;
   if (!state.products.length) state.products = [{ id: DEFAULT_PRODUCT, qty: 1 }];
-  state.currentProductId = initial.view ?? state.products[0].id;
+  state.currentProductId = initial.view ?? (state.products.some((p) => p.id === state.currentProductId) ? state.currentProductId : state.products[0].id);
   if (MODES.includes(initial.mode)) state.settings.mode = initial.mode;
 
   const hubSelect = $('hub');
@@ -581,7 +817,8 @@ async function boot() {
     }, 120),
     onSystemPick: async (system) => {
       state.system = system;
-      form.setSystem(system.zh && system.zh !== system.en ? `${system.zh} ${system.en}` : system.en);
+      form.setSystem(systemLabel(system));
+      saveSettings();
       try {
         await fetchIndices(false);
         recalc();
@@ -591,10 +828,18 @@ async function boot() {
     },
   });
 
+  form.setIndices(state.settings.costIndex);
+  form.setSystem(systemLabel(state.system));
+
   const tabs = document.querySelectorAll('.tab');
   tabs.forEach((tab) => tab.addEventListener('click', () => void (showTab(tab.dataset.tab), writeHash())));
 
   $('refresh').addEventListener('click', () => void refreshPrices());
+  $('hot-btn').addEventListener('click', () => (state.hot.open ? closeHotPanel() : openHotPanel()));
+  $('hot-panel').addEventListener('click', () => closeHotPanel());
+  document.addEventListener('keydown', (event) => {
+    if (event.key === 'Escape' && state.hot.open) closeHotPanel();
+  });
   $('check-sde').addEventListener('click', () => void updateSde());
   void loadLowIndex();
   // 窄屏上设置面板默认收起

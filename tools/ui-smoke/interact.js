@@ -167,6 +167,158 @@
   } catch (err) {
     log.push({ name: '交互过程抛出异常', ok: false, detail: `${err?.stack ?? err}`.slice(0, 400) });
   }
+  // 8) 方案管理：保存、另存为、切换、重命名、导出、导入、删除
+  try {
+    const planBar = () => $('plan-bar');
+    const planButton = (label) => [...planBar().querySelectorAll('button')].find((b) => b.textContent === label);
+    const confirmPlanEdit = async (value) => {
+      const input = $('plan-name-input');
+      input.value = value;
+      [...planBar().querySelectorAll('button')].find((b) => b.textContent === '确定').click();
+      await sleep(250);
+    };
+    const readPlans = () => JSON.parse(localStorage.getItem('eve-indy.plans.v1') ?? 'null');
+
+    planButton('保存为方案').click();
+    await sleep(120);
+    check('保存为方案时出现名称输入框', !!$('plan-name-input') && $('plan-name-input').value.length > 0, $('plan-name-input')?.value);
+    await confirmPlanEdit('方案 A');
+    const storeA = readPlans();
+    const planA = storeA?.plans?.find((p) => p.name === '方案 A');
+    check('方案已保存到本地', !!planA && storeA.activeId === planA.id && planA.data.products[0]?.qty === 1000 && planA.data.settings.mode === 'auto', `${storeA?.plans?.map((p) => p.name).join(' | ')} / active=${storeA?.activeId}`);
+    check('方案下拉框选中新方案', $('plan-select').value === planA?.id && $('plan-select').selectedOptions[0]?.textContent === '方案 A', $('plan-select').selectedOptions[0]?.textContent);
+
+    // 另存为方案 B（当前状态是方案 A 的一份拷贝），再在方案 B 上改数量与设置：只影响 B，A 保持原样
+    planButton('另存为').click();
+    await sleep(120);
+    await confirmPlanEdit('方案 B');
+    const storeB = readPlans();
+    const planB = storeB?.plans?.find((p) => p.name === '方案 B');
+    check('另存为第二个方案', storeB?.plans?.length === 2 && planB?.data.products[0]?.qty === 1000 && storeB.activeId === planB.id, storeB?.plans?.map((p) => `${p.name}:${p.data.products[0]?.qty}`).join(' | '));
+
+    const qtyInput2 = document.querySelector('#plan input[type="number"]');
+    qtyInput2.value = '5';
+    qtyInput2.dispatchEvent(new Event('input', { bubbles: true }));
+    [...document.querySelectorAll('#settings .segmented button')].find((b) => b.textContent === '购买中间品').click();
+    await sleep(700);
+    const storeEdited = readPlans();
+    const editedA = storeEdited.plans.find((p) => p.id === planA.id);
+    const editedB = storeEdited.plans.find((p) => p.id === planB.id);
+    check('改动自动保存到当前方案 B，不影响方案 A', editedB.data.products[0]?.qty === 5 && editedB.data.settings.mode === 'buy' && editedA.data.products[0]?.qty === 1000 && editedA.data.settings.mode === 'auto', `A:${editedA.data.products[0]?.qty}/${editedA.data.settings.mode} B:${editedB.data.products[0]?.qty}/${editedB.data.settings.mode}`);
+
+    // 切回方案 A
+    $('plan-select').value = planA.id;
+    $('plan-select').dispatchEvent(new Event('change', { bubbles: true }));
+    await sleep(1000);
+    check('切换方案后恢复数量与设置', document.querySelector('#plan input[type="number"]')?.value === '1000' && /mode=auto/.test(location.hash) && $('plan-select').value === planA.id, `${document.querySelector('#plan input[type="number"]')?.value} / ${location.hash}`);
+    check('切换方案后重算结果正常', /地精灵 II/.test($('search').value) && !!document.querySelector('#summary .tile-hero .tile-value'), $('search').value);
+
+    // 重命名
+    planButton('重命名').click();
+    await sleep(120);
+    check('重命名时输入框预填当前名称', $('plan-name-input')?.value === '方案 A', $('plan-name-input')?.value);
+    await confirmPlanEdit('方案 A 改名');
+    check('重命名方案', [...$('plan-select').options].some((o) => o.textContent === '方案 A 改名'), [...$('plan-select').options].map((o) => o.textContent).join(' | '));
+
+    // 导出（拦截下载）
+    const originalCreate = URL.createObjectURL;
+    const originalClick = HTMLAnchorElement.prototype.click;
+    let exportedBlob = null;
+    let exportedName = '';
+    URL.createObjectURL = (blob) => {
+      exportedBlob = blob;
+      return 'blob:mock';
+    };
+    HTMLAnchorElement.prototype.click = function () {
+      exportedName = this.download;
+    };
+    planButton('导出').click();
+    await sleep(120);
+    URL.createObjectURL = originalCreate;
+    HTMLAnchorElement.prototype.click = originalClick;
+    const exportedText = exportedBlob ? await exportedBlob.text() : '';
+    check('导出方案为 JSON 文件', /"format": "eve-indy-plan"/.test(exportedText) && /方案 A 改名/.test(exportedText) && /\.json$/.test(exportedName), `${exportedName} / ${exportedText.slice(0, 50)}`);
+
+    // 导入：把方案 B 的数据作为文件导入
+    const latestB = readPlans().plans.find((p) => p.id === planB.id);
+    const importText = JSON.stringify({ format: 'eve-indy-plan', version: 1, name: '导入方案', data: latestB.data });
+    const fileInput = planBar().querySelector('input[type="file"]');
+    const transfer = new DataTransfer();
+    transfer.items.add(new File([importText], 'plan.json', { type: 'application/json' }));
+    fileInput.files = transfer.files;
+    fileInput.dispatchEvent(new Event('change', { bubbles: true }));
+    await sleep(1200);
+    const storeC = readPlans();
+    const imported = storeC?.plans?.find((p) => p.name === '导入方案');
+    check('导入方案并切换到它', !!imported && storeC.activeId === imported.id && $('plan-select').selectedOptions[0]?.textContent === '导入方案', storeC?.plans?.map((p) => p.name).join(' | '));
+    check('导入的方案内容生效', document.querySelector('#plan input[type="number"]')?.value === '5', document.querySelector('#plan input[type="number"]')?.value);
+
+    // 删除活动方案
+    planButton('删除').click();
+    await sleep(250);
+    const storeD = readPlans();
+    check('删除方案后回到未保存状态', storeD.activeId === null && !storeD.plans.some((p) => p.name === '导入方案') && $('plan-select').value === '' && planButton('删除').disabled, `${storeD.plans.map((p) => p.name).join(' | ')} / active=${storeD.activeId}`);
+  } catch (err) {
+    log.push({ name: '方案管理操作抛出异常', ok: false, detail: `${err?.stack ?? err}`.slice(0, 400) });
+  }
+  // 9) 热门成品排行榜面板
+  try {
+    const hotRows = () => [...document.querySelectorAll('#hot-panel .hot-table tbody tr:not(.hot-group)')];
+    const hotGroups = () => [...document.querySelectorAll('#hot-panel .hot-table tbody tr.hot-group')].map((row) => text(row));
+    const hotRowTexts = () => hotRows().map((row) => text(row));
+    $('hot-btn').click();
+    await sleep(300);
+    check('点“热门成品”打开面板，默认“每类前 10”视图', !$('hot-panel').hidden && hotRows().length === 4 && hotGroups().length === 3, `${hotRows().length} 行 / ${hotGroups().length} 组`);
+    check('默认分组按组内第 1 名排序：装备在前、舰船在后', /装备 · 前 \d+ 名/.test(hotGroups()[0] ?? '') && /舰船 · 前 \d+ 名/.test(hotGroups().at(-1) ?? ''), hotGroups().join(' | '));
+    check('舰船类出现在榜单里', hotRowTexts().some((t) => /Rifter/.test(t ?? '')), hotRowTexts().filter((t) => /Rifter/.test(t ?? ''))[0]?.slice(0, 80));
+    check('默认按近 7 天日均销量排序', /Abatis/.test(text(hotRows()[0])), hotRowTexts()[0]?.slice(0, 60));
+    check('面板显示口径说明与买单量列', /The Forge.*Jita.*买单量已剔除价格异常/.test(text(document.querySelector('#hot-panel .hot-head'))) && /站内买单量/.test(text(document.querySelector('#hot-panel thead'))), text(document.querySelector('#hot-panel thead'))?.slice(0, 100));
+
+    [...document.querySelectorAll('#hot-panel .hot-sort button')].find((b) => b.textContent === '总榜').click();
+    await sleep(150);
+    check('切到“总榜”后不再分组', hotGroups().length === 0 && hotRows().length === 4, `${hotRows().length} 行 / ${hotGroups().length} 组`);
+    check('总榜第一仍是 7 日均最高的物品', /Abatis/.test(text(hotRows()[0])), hotRowTexts()[0]?.slice(0, 60));
+
+    [...document.querySelectorAll('#hot-panel .hot-sort button')].find((b) => b.textContent === '按 30 日均').click();
+    await sleep(150);
+    check('切换为按 30 日均排序', /Hobgoblin I/.test(text(hotRows()[0])), hotRowTexts()[0]?.slice(0, 60));
+
+    const categorySelect = $('hot-category');
+    categorySelect.value = '18';
+    categorySelect.dispatchEvent(new Event('change', { bubbles: true }));
+    await sleep(150);
+    check('按类别筛选后只剩无人机', hotRows().length === 2 && hotRows().every((row) => /无人机/.test(text(row))), hotRowTexts().map((t) => t?.slice(0, 20)).join(' | '));
+
+    const techSelect = $('hot-tech');
+    techSelect.value = '2';
+    techSelect.dispatchEvent(new Event('change', { bubbles: true }));
+    await sleep(150);
+    check('按科技等级筛选只剩 T2', hotRows().length === 1 && /Hobgoblin II/.test(text(hotRows()[0])), hotRowTexts()[0]?.slice(0, 60));
+
+    // 切回“每类前 10”并清空筛选，确认筛选生效于分组视图，再把“地精灵 I”加入生产清单
+    [...document.querySelectorAll('#hot-panel .hot-sort button')].find((b) => b.textContent === '每类前 10').click();
+    await sleep(150);
+    check('每类前 10 视图中筛选条件保持生效', hotRows().length === 1 && hotGroups().length === 1 && /无人机/.test(hotGroups()[0] ?? ''), hotRowTexts()[0]?.slice(0, 60));
+    $('hot-category').value = '';
+    $('hot-category').dispatchEvent(new Event('change', { bubbles: true }));
+    await sleep(100);
+    $('hot-tech').value = '';
+    $('hot-tech').dispatchEvent(new Event('change', { bubbles: true }));
+    await sleep(100);
+    const addRow = hotRows().find((row) => /Hobgoblin I\b|Hobgoblin I 地/.test(text(row)) || (text(row).includes('Hobgoblin I') && !text(row).includes('Hobgoblin II')));
+    addRow?.querySelector('button').click();
+    await sleep(900);
+    check('点“加入清单”后关闭面板并把物品加进生产清单', $('hot-panel').hidden && /2454/.test(location.hash) && [...document.querySelectorAll('#plan .plan-name')].some((b) => /地精灵 I/.test(text(b))), `${location.hash} / ${[...document.querySelectorAll('#plan .plan-name')].map((b) => text(b)).join(' | ')}`);
+
+    $('hot-btn').click();
+    await sleep(200);
+    check('再次打开面板直接使用已加载的数据', !$('hot-panel').hidden && hotRows().length === 4 && hotGroups().length === 3, `${hotRows().length} 行 / ${hotGroups().length} 组`);
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    await sleep(150);
+    check('按 Esc 关闭面板', $('hot-panel').hidden, '');
+  } catch (err) {
+    log.push({ name: '热门成品操作抛出异常', ok: false, detail: `${err?.stack ?? err}`.slice(0, 400) });
+  }
   check('运行期间没有脚本错误', errors.length === 0, errors.join(' | '));
   const failed = log.filter((entry) => !entry.ok);
   const pre = document.createElement('pre');
