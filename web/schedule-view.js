@@ -30,7 +30,7 @@ function characterCard(char, index, characters, setCharacters) {
   const update = (patch) => setCharacters(characters.map((c, i) => (i === index ? { ...c, ...patch } : c)));
   const nameInput = h('input', { type: 'text', class: 'char-name', 'aria-label': '角色名称', maxlength: 24 });
   nameInput.value = char.name ?? '';
-  nameInput.addEventListener('input', () => update({ name: nameInput.value }));
+  nameInput.addEventListener('change', () => update({ name: nameInput.value }));
   const skills = CHARACTER_SKILLS.map((s) => {
     const select = h(
       'select',
@@ -158,11 +158,50 @@ function taskList(stat, schedule) {
   );
 }
 
+/** 草稿提示与确认 / 放弃按钮。 */
+function makeApplyBar({ draftDirty, applyCharacters, discardCharacters }) {
+  return h(
+    'div',
+    { class: `char-apply-bar${draftDirty ? ' is-dirty' : ''}` },
+    h(
+      'span',
+      { class: 'hint' },
+      draftDirty ? '角色设置有未应用的修改，下方完成用时 / 时间轴 / 任务清单仍是上次确认的结果。' : '修改角色或技能后，点击“确认并生成任务安排”重新排程。',
+    ),
+    h('button', { type: 'button', class: 'btn', disabled: !draftDirty, onclick: () => applyCharacters?.() }, '确认并生成任务安排'),
+    h('button', { type: 'button', class: 'btn btn-sm', disabled: !draftDirty, onclick: () => discardCharacters?.() }, '放弃修改'),
+  );
+}
+
+/** 角色卡片与“添加角色”按钮。 */
+function makeCharacterEditor({ characters, setCharacters }) {
+  return h(
+    'div',
+    { id: 'schedule-character-editor' },
+    h('div', { class: 'char-cards' }, ...characters.map((char, index) => characterCard(char, index, characters, setCharacters))),
+    h('button', { type: 'button', class: 'btn', onclick: () => setCharacters([...characters, defaultCharacter(`角色 ${characters.length + 1}`)]) }, '＋ 添加角色'),
+  );
+}
+
+/**
+ * 只更新任务安排页里的角色编辑区（卡片 + 草稿提示 / 按钮），不重建完成用时、时间轴与任务清单，
+ * 避免每次改技能 / 增删角色都重绘整页造成卡顿。
+ * @returns {boolean} 是否找到了任务安排页的编辑区（不在该标签页时返回 false）
+ */
+export function renderScheduleDraft(container, args) {
+  const bar = container.querySelector('.char-apply-bar');
+  const editor = container.querySelector('#schedule-character-editor');
+  if (!bar || !editor) return false;
+  bar.replaceWith(makeApplyBar(args));
+  editor.replaceWith(makeCharacterEditor(args));
+  return true;
+}
+
 /**
  * @param {HTMLElement} container
- * @param {{result:object, schedule:object, characters:object[], setCharacters:Function, setSplitJobs:Function, showProduct:Function}} args
+ * @param {{result:object, schedule:object, characters:object[], draftDirty:boolean, setCharacters:Function, applyCharacters:Function, discardCharacters:Function, setSplitJobs:Function, showProduct:Function}} args
  */
-export function renderSchedule(container, { result, schedule, characters, setCharacters, setSplitJobs }) {
+export function renderSchedule(container, { result, schedule, characters, draftDirty = false, setCharacters, applyCharacters, discardCharacters, setSplitJobs }) {
   const s = result.summary;
   const hours = schedule.makespan / 3600;
   const stalled = schedule.unscheduled;
@@ -185,6 +224,7 @@ export function renderSchedule(container, { result, schedule, characters, setCha
       '默认按人的操作习惯安排：每个工序保持一个连续任务，只由一个角色完成，仅在超过蓝图单任务 run 上限时拆成最少的整 run 任务。开启“允许并行拆分”后，才会把整数 run 的任务拆成多份并行到多个任务槽 / 角色以缩短完工时间（按整数 run 拆）。',
     ),
   );
+  const applyBar = makeApplyBar({ draftDirty, applyCharacters, discardCharacters });
   setContent(
     container,
     h(
@@ -199,10 +239,10 @@ export function renderSchedule(container, { result, schedule, characters, setCha
       ? h('div', { class: 'status-line' }, `${stalled.length} 道工序没有角色能满足技能要求，没有排进安排（未计入完成用时）：${stalled.slice(0, 5).map((t) => t.zh || t.en).join('、')}${stalled.length > 5 ? ' 等' : ''}。在下面的角色里补上相应技能即可。`)
       : null,
     splitControl,
+    applyBar,
     h('section', { class: 'group' },
       h('h3', null, '角色', h('span', { class: 'muted' }, '任务槽由“大规模生产 / 反应 / 实验室运作”几项技能决定；做得快慢和能否执行某道工序看其它技能')),
-      h('div', { class: 'char-cards' }, ...characters.map((char, index) => characterCard(char, index, characters, setCharacters))),
-      h('button', { type: 'button', class: 'btn', onclick: () => setCharacters([...characters, defaultCharacter(`角色 ${characters.length + 1}`)]) }, '＋ 添加角色'),
+      makeCharacterEditor({ characters, setCharacters }),
     ),
     h('section', { class: 'group' },
       h('h3', null, '时间轴', h('span', { class: 'muted' }, schedule.scheduled.length ? '每一行是一个角色的一个任务槽' : '没有可排程的工序')),

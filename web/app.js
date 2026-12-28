@@ -24,7 +24,7 @@ import {
   updatePlan,
   writePlanStore,
 } from './plans.js';
-import { renderSchedule } from './schedule-view.js';
+import { renderSchedule, renderScheduleDraft } from './schedule-view.js';
 
 const $ = (id) => document.getElementById(id);
 const STORAGE_KEY = 'eve-indy.settings.v1';
@@ -44,8 +44,10 @@ const state = {
   /** 合并后的全部节点，供计算引擎使用 */
   nodes: {},
   reprocess: { sources: {}, entries: {} },
-  /** 角色：各自的技能等级，任务槽与时间加成由此推出 */
+  /** 角色（已确认）：各自的技能等级，任务槽与时间加成由此推出 */
   characters: [],
+  /** 任务安排页里正在编辑但尚未确认的角色草稿；null 表示没有未应用的修改 */
+  draftCharacters: null,
   /** 按角色排程的结果 */
   schedule: null,
   prices: {},
@@ -184,9 +186,31 @@ function loadCharacters() {
   state.characters = [normalizeCharacter(defaultCharacter('角色 1'))];
 }
 
-/** 替换角色列表并重新排程。 */
-function setCharacters(characters) {
-  state.characters = characters;
+const normalizeRoster = (characters) => characters.slice(0, 12).map(normalizeCharacter);
+
+/** 当前标签页若在任务安排，只更新角色编辑区（卡片与确认栏），不重建整页。 */
+function refreshScheduleDraft() {
+  return renderScheduleDraft($('pane-schedule'), {
+    characters: state.draftCharacters ?? state.characters,
+    draftDirty: !!state.draftCharacters,
+    setCharacters: editCharacters,
+    applyCharacters: commitCharacters,
+    discardCharacters: discardCharacterChanges,
+  });
+}
+
+/** 任务安排页里编辑角色：只写入草稿并更新角色卡片区，不重算排程也不重绘时间轴；等用户点确认才生效。 */
+function editCharacters(characters) {
+  const next = normalizeRoster(characters);
+  state.draftCharacters = JSON.stringify(next) === JSON.stringify(state.characters) ? null : next;
+  if (!refreshScheduleDraft()) renderPane();
+}
+
+/** 把草稿角色提交为正式角色，保存并重新生成任务安排。 */
+function commitCharacters() {
+  if (!state.draftCharacters) return;
+  state.characters = state.draftCharacters;
+  state.draftCharacters = null;
   try {
     localStorage.setItem(CHARACTERS_KEY, JSON.stringify(state.characters));
   } catch {
@@ -194,6 +218,13 @@ function setCharacters(characters) {
   }
   saveSettings();
   recalc();
+}
+
+/** 放弃角色草稿，恢复为已确认的角色。 */
+function discardCharacterChanges() {
+  if (!state.draftCharacters) return;
+  state.draftCharacters = null;
+  if (!refreshScheduleDraft()) renderPane();
 }
 
 /** 立即把当前状态写入浏览器本地存储：单个自动保存状态，以及有活动方案时自动更新该方案。 */
@@ -280,8 +311,11 @@ function renderPane() {
     renderSchedule($('pane-schedule'), {
       result,
       schedule: state.schedule,
-      characters: state.characters,
-      setCharacters,
+      characters: state.draftCharacters ?? state.characters,
+      draftDirty: !!state.draftCharacters,
+      setCharacters: editCharacters,
+      applyCharacters: commitCharacters,
+      discardCharacters: discardCharacterChanges,
       setSplitJobs: (value) => {
         state.settings.splitJobs = !!value;
         saveSettings();
@@ -353,6 +387,7 @@ function applyStateData(data) {
   state.system = normalized.system;
   state.decisions = normalized.decisions;
   state.characters = normalized.characters;
+  state.draftCharacters = null;
   state.currentProductId = state.products.some((p) => p.id === normalized.currentProductId) ? normalized.currentProductId : state.products[0].id;
   state.expanded = defaultExpanded();
   state.graphs.clear();

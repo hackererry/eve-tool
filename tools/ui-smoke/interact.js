@@ -247,29 +247,102 @@
     await sleep(700);
     check('切回不拆分后任务条数恢复', bars() === defaultBars, `${bars()} 条`);
 
-    // 再加一个角色
+    // 6c-2) 角色编辑先成为草稿，点“确认并生成任务安排”后才重算
+    const applyBtn = () => [...document.querySelectorAll('#pane-schedule button')].find((b) => b.textContent === '确认并生成任务安排');
+    const discardBtn = () => [...document.querySelectorAll('#pane-schedule button')].find((b) => b.textContent === '放弃修改');
+    const localChars = () => JSON.parse(localStorage.getItem('eve-indy.characters.v1') ?? '[]');
+    check('没有修改时确认按钮不可用', applyBtn()?.disabled === true && discardBtn()?.disabled === true, '');
+
+    // 添加角色：卡片立即出现，但排程与本地保存都要等确认
     ;[...document.querySelectorAll('#pane-schedule button')].find((b) => b.textContent.includes('添加角色')).click();
-    await sleep(600);
-    check('添加角色后出现第二张角色卡', document.querySelectorAll('#pane-schedule .char-card').length === 2, '');
-    // 默认不拆分时整个工序只交给一个角色（不会拆给两人），开启并行拆分后多出的角色参与并行才会更快
+    await sleep(300);
+    check(
+      '添加角色先进入草稿：出现第二张角色卡、提示未应用、但不重算',
+      document.querySelectorAll('#pane-schedule .char-card').length === 2 &&
+        /未应用的修改/.test(text(document.querySelector('#pane-schedule .char-apply-bar'))) &&
+        applyBtn()?.disabled === false &&
+        makespan() === oneCharacter &&
+        localChars().length !== 2,
+      `cards=2? ${document.querySelectorAll('#pane-schedule .char-card').length}, makespan=${makespan()}, saved=${localChars().length}`,
+    );
+    // 草稿未确认时切并行拆分也不会用上草稿里的第二个角色
+    splitButton('允许并行拆分').click();
+    await sleep(500);
+    splitButton('不拆分（默认）').click();
+    await sleep(500);
+
+    // 点确认后才保存并重新生成终版安排
+    applyBtn().click();
+    await sleep(700);
+    check(
+      '点击“确认并生成任务安排”后保存角色并清掉草稿提示',
+      !/未应用的修改/.test(text(document.querySelector('#pane-schedule .char-apply-bar'))) &&
+        applyBtn()?.disabled === true &&
+        localChars().length === 2,
+      `saved=${localChars().length}, btnDisabled=${applyBtn()?.disabled}`,
+    );
+    // 走“放弃修改”：把第一个角色的“批量生产学”降到 0 级后放弃，卡片恢复原值
+    const gbarBefore = document.querySelector('#pane-schedule .gbar');
+    const taskRowBefore = document.querySelector('#pane-schedule .task-list tbody tr');
+    const production = document.querySelector('#pane-schedule .char-skill select[aria-label="批量生产学"]');
+    production.value = '0';
+    production.dispatchEvent(new Event('change', { bubbles: true }));
+    await sleep(300);
+    check(
+      '改技能先进入草稿：卡片立即显示任务槽减少，但不重算也不保存',
+      /制造槽 1 ·/.test(text(document.querySelector('#pane-schedule .char-head'))) &&
+        /未应用的修改/.test(text(document.querySelector('#pane-schedule .char-apply-bar'))) &&
+        makespan() === oneCharacter &&
+        localChars()[0].skills.massProduction === 5,
+      text(document.querySelector('#pane-schedule .char-head')),
+    );
+    check(
+      '改技能只更新角色编辑区，不重建时间轴与任务清单（不卡顿）',
+      gbarBefore?.isConnected && document.querySelector('#pane-schedule .gbar') === gbarBefore && taskRowBefore?.isConnected && document.querySelector('#pane-schedule .task-list tbody tr') === taskRowBefore,
+      `gbar connected=${gbarBefore?.isConnected}, taskRow connected=${taskRowBefore?.isConnected}`,
+    );
+    discardBtn().click();
+    await sleep(300);
+    check(
+      '放弃修改后恢复已确认的技能与任务槽',
+      document.querySelector('#pane-schedule .char-skill select[aria-label="批量生产学"]')?.value === '5' &&
+        /制造槽 11 ·/.test(text(document.querySelector('#pane-schedule .char-head'))) &&
+        applyBtn()?.disabled === true,
+      text(document.querySelector('#pane-schedule .char-head')),
+    );
+
+    // 再改技能并确认，然后确认后开启并行拆分：两个角色参与并行，用时变短
+    const production2 = document.querySelector('#pane-schedule .char-skill select[aria-label="批量生产学"]');
+    production2.value = '0';
+    production2.dispatchEvent(new Event('change', { bubbles: true }));
+    await sleep(200);
+    applyBtn().click();
+    await sleep(800);
+    check(
+      '确认技能修改后保存任务槽并重算',
+      /制造槽 1 ·/.test(text(document.querySelector('#pane-schedule .char-head'))) && localChars()[0].skills.massProduction === 0,
+      text(document.querySelector('#pane-schedule .char-head')),
+    );
+    // 恢复技能为 5 并确认
+    const production3 = document.querySelector('#pane-schedule .char-skill select[aria-label="批量生产学"]');
+    production3.value = '5';
+    production3.dispatchEvent(new Event('change', { bubbles: true }));
+    await sleep(200);
+    applyBtn().click();
+    await sleep(800);
     splitButton('允许并行拆分').click();
     await sleep(700);
     check('两个角色 + 允许并行拆分后完成用时变短', toMinutes(makespan()) < toMinutes(oneCharacter), `${oneCharacter} → ${makespan()}`);
     splitButton('不拆分（默认）').click();
     await sleep(700);
-    // 改技能：把第一个角色的“批量生产学”降到 0 级，制造任务槽变成 1
-    const production = document.querySelector('#pane-schedule .char-skill select[aria-label="批量生产学"]');
-    production.value = '0';
-    production.dispatchEvent(new Event('change', { bubbles: true }));
-    await sleep(600);
-    check('降低技能后任务槽随之减少', /制造槽 1 ·/.test(text(document.querySelector('#pane-schedule .char-head'))), text(document.querySelector('#pane-schedule .char-head')));
-    check('角色设置已保存到本地', (JSON.parse(localStorage.getItem('eve-indy.characters.v1') ?? '[]').length) === 2, '');
-    production.value = '5';
-    production.dispatchEvent(new Event('change', { bubbles: true }));
-    await sleep(400);
+
+    // 删除第二个角色也要确认后才生效
     ;[...document.querySelectorAll('#pane-schedule .char-card')][1].querySelector('.char-actions button:last-child').click();
-    await sleep(400);
-    check('可以删除角色', document.querySelectorAll('#pane-schedule .char-card').length === 1, '');
+    await sleep(300);
+    check('删除角色先进入草稿', document.querySelectorAll('#pane-schedule .char-card').length === 1 && localChars().length === 2 && applyBtn()?.disabled === false, `cards=${document.querySelectorAll('#pane-schedule .char-card').length}, saved=${localChars().length}`);
+    applyBtn().click();
+    await sleep(700);
+    check('确认后删除角色并保存', document.querySelectorAll('#pane-schedule .char-card').length === 1 && localChars().length === 1, `saved=${localChars().length}`);
 
     // 6d) 从生产清单移除成品
     document.querySelectorAll('#plan .plan-remove')[1].click();
