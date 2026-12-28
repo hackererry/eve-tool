@@ -19,8 +19,11 @@ export function initTooltip(element) {
 /** 设置元素内容。与 replaceChildren 不同，会忽略 null / false，而不是把它们渲染成文字。 */
 export function setContent(el, ...children) {
   // 每次渲染都会新建滚动容器（.table-wrap），直接替换会让滚动位置归零（展开/折叠时跳到顶部）；
-  // 这里先记下各滚动区域的滚动位置，渲染完再还原。
+  // 窄屏布局下滚动条在整个页面上，清空内容的一瞬间页面高度塌缩还会让浏览器夹取 / 锚定 window 滚动位置。
+  // 这里先记下各滚动区域和整页的滚动位置，渲染完再还原。
   const scrolled = [...el.querySelectorAll('.table-wrap')].map((node) => [node.scrollTop, node.scrollLeft]);
+  const pageX = window.scrollX;
+  const pageY = window.scrollY;
   el.replaceChildren();
   for (const child of children.flat(Infinity)) if (child != null && child !== false) el.append(child);
   if (scrolled.length) {
@@ -31,6 +34,7 @@ export function setContent(el, ...children) {
       node.scrollLeft = saved[1];
     });
   }
+  if (window.scrollX !== pageX || window.scrollY !== pageY) window.scrollTo(pageX, pageY);
 }
 
 /** 给元素加上悬停 / 聚焦提示。text() 返回提示内容的节点数组。 */
@@ -108,7 +112,11 @@ export function renderSummary(container, result, nameOf = () => '') {
       costRatio == null ? null : h('div', { class: 'meter', role: 'img', 'aria-label': `成本占售价 ${fmtPct(costRatio)}` }, h('i', { style: { width: `${costRatio * 100}%`, background: s.profit < 0 ? 'var(--critical)' : null } })),
       h('div', { class: 'tile-note' }, costRatio == null ? '成品没有市场挂单，无法计算利润率' : `成本占净售价 ${fmtPct(costRatio)}`),
     ),
-    tile('单件成本', one ? fmtIsk(one.unitCost) : '—', one ? `共 ${fmtQty(one.qty)} 件，合计 ${fmtIsk(one.totalCost)}` : `合计 ${fmtIsk(s.totalCost)}`),
+    tile(
+      '单件成本',
+      one ? fmtIsk(one.unitCost) : '—',
+      `${one ? `共 ${fmtQty(one.qty)} 件，合计 ${fmtIsk(one.totalCost)}` : `合计 ${fmtIsk(s.totalCost)}`}${s.excess > 0.005 ? `；含余料盈余 ${fmtIsk(s.excess)}（未抵成负成本）` : ''}`,
+    ),
     tile('单件净售价', one ? fmtIsk(one.sale.net / one.qty) : '—', one ? `市场卖一价 ${fmtUnit(one.marketUnit)}，已扣税费` : `合计 ${fmtIsk(s.sale.net)}`),
     tile('利润率', fmtPct(s.margin), '利润 ÷ 净售价'),
     tile('成本利润率', fmtPct(s.roi), '利润 ÷ 成本'),
@@ -161,7 +169,8 @@ function detailText(node, buySide) {
   if (node.kind === 'refine') {
     if (node.family) return '由原料提炼，用量见“提炼方案”';
     const parts = [`精炼 ${fmtQty(d.batches)} 批，提炼率 ${fmtPct(d.yield, 0)}`];
-    if (d.credit) parts.push(`副产品抵扣 ${fmtIsk(d.credit)}`);
+    if (d.credit) parts.push(`副产品抵扣 ${fmtIsk(d.creditApplied ?? d.credit)}`);
+    if (d.surplusExcess > 0.005) parts.push(`余料盈余 ${fmtIsk(d.surplusExcess)}`);
     return parts.join('，');
   }
   const parts = [];
@@ -176,7 +185,9 @@ function detailText(node, buySide) {
   }
   parts.push(fmtDuration(d.timeSec));
   if (d.noCharacter) parts.push('没有角色满足技能要求');
-  if (d.surplusCredit > 0.005) parts.push(`余量抵扣 ${fmtIsk(d.surplusCredit)}`);
+  const appliedSurplus = d.surplusCreditApplied ?? d.surplusCredit;
+  if (appliedSurplus > 0.005) parts.push(`余量抵扣 ${fmtIsk(appliedSurplus)}`);
+  if (d.surplusExcess > 0.005) parts.push(`余料盈余 ${fmtIsk(d.surplusExcess)}`);
   return parts.join(' · ');
 }
 
@@ -398,6 +409,9 @@ export function renderCost(container, result, name) {
     b.credits > 0.005
       ? h('p', { class: 'hint', style: { margin: '-6px 6px 14px' } }, `另有抵扣 ${fmtIsk(b.credits, { compact: false })} ISK（未精炼中间物的副产品、多生产出的产物，按买一价卖出）`)
       : null,
+    b.excess > 0.005
+      ? h('p', { class: 'hint', style: { margin: '-6px 6px 14px' } }, `余料盈余 ${fmtIsk(b.excess, { compact: false })} ISK：多生产产物 / 副产品卖出后超出成本的部分，单独计入收益，不把成本抵成负数`)
+      : null,
     h('div', { class: 'group' },
       h('h3', null, '成本与售价', h('span', { class: 'muted' }, '同一比例尺')),
       h('div', { class: 'bars' },
@@ -420,6 +434,7 @@ export function renderCost(container, result, name) {
         h('tr', null, h('td', null, ...parts.map(([label]) => label).join(' + ')), h('td', { class: 'num' }, fmtIsk(grossCost, { compact: false }))),
         ...(b.credits > 0.005 ? [h('tr', null, h('td', { class: 'muted' }, '抵扣'), h('td', { class: 'num muted' }, fmtIsk(-b.credits, { compact: false })))] : []),
         h('tr', null, h('td', null, '总成本'), h('td', { class: 'num' }, fmtIsk(s.totalCost, { compact: false }))),
+        ...(b.excess > 0.005 ? [h('tr', null, h('td', { class: 'muted' }, '余料盈余（单独计入利润）'), h('td', { class: 'num muted' }, `+${fmtIsk(b.excess, { compact: false })}`))] : []),
       ],
       [h('tr', null, h('td', null, '利润'), h('td', { class: 'num' }, fmtSigned(s.profit, (value) => fmtIsk(value, { compact: false }))))],
     ),

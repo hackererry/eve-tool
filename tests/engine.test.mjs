@@ -224,7 +224,84 @@ test('矿物按比例折算的提炼成本与整批提炼的成本口径一致',
   assert.deepEqual(scaled.purchases.map((p) => p.id), [21]);
   near(scaled.purchases[0].qty, 90 / 278 * 100);
   const exact = run({ nodes, prices, adjusted: { 20: 1 }, reprocess, settings: { productId: 1, qty: 1, mode: 'buy', refineSource: { ore: 'refine' }, batchMode: 'exact' } });
-  near(exact.summary.breakdown.refine, 100 - 188 * NET(0.9));
+  // 盈余抵扣（188 × 净买价）超过矿石成本 100：提炼成本封顶为 0，超出部分记为余料盈余
+  near(exact.refinePlans.ore.surplusExcess, 188 * NET(0.9) - 100);
+  near(exact.refinePlans.ore.netCost, 0);
+  near(exact.summary.breakdown.refine, 0);
+  near(exact.summary.excess, 188 * NET(0.9) - 100);
+  assert.ok(exact.summary.totalCost >= 0 && exact.summary.unitCost >= 0);
+});
+
+test('余量抵扣超过工序成本时单件成本封顶为 0，超出部分记为余料盈余并仍计入利润', () => {
+  // 反应 1 run 产出 200 个（这里用制造配方 out=200 模拟），只做 1 个：199 个余量的抵扣远高于成本
+  const nodes = { 1: item(1, { recipes: [manufacture([[TRIT, 1]], { out: 200 })] }), 2: item(TRIT) };
+  const prices = { 1: { sell: 100, buy: 90 }, 2: { sell: 10, buy: 8 } };
+  const result = run({ nodes, prices, adjusted: { 2: 10 }, settings: { productId: 1, qty: 1, mode: 'make' } });
+  const root = result.root;
+  const rawCredit = 199 * NET(90);
+  near(root.detail.surplusCredit, rawCredit); // 原始抵扣能力不变
+  near(root.detail.surplusCreditApplied + root.excess, rawCredit); // 抵扣 = 实际用掉的部分 + 余料盈余
+  assert.ok(root.detail.surplusCreditApplied > 0 && root.detail.surplusCreditApplied < rawCredit);
+  assert.equal(root.cost, 0);
+  assert.ok(root.excess > 0);
+  near(root.excess, rawCredit - root.detail.surplusCreditApplied);
+  assert.equal(result.summary.totalCost, 0);
+  assert.equal(result.summary.unitCost, 0);
+  near(result.summary.excess, root.excess);
+  near(result.summary.profit, result.summary.sale.net + root.excess); // 利润保持旧口径：净售价 − (封顶成本 − 盈余)
+  near(result.summary.breakdown.credits, root.detail.surplusCreditApplied);
+  near(result.summary.breakdown.excess, root.excess);
+  // 关掉余量抵扣后成本为正常的正数，没有余料盈余
+  const off = run({ nodes, prices, adjusted: { 2: 10 }, settings: { productId: 1, qty: 1, mode: 'make', creditSurplus: false } });
+  assert.equal(off.summary.excess, 0);
+  assert.ok(off.summary.unitCost > 0);
+});
+
+test('中间产物按整批计算时，余量抵扣最多把该中间产物成本抵到 0', () => {
+  // 成品需要 1 个中间产物 3；3 的 1 run 产出 200 个，只做 1 个时 199 个余量按买一价抵扣
+  const nodes = {
+    1: item(1, { recipes: [manufacture([[3, 1]])] }),
+    3: item(3, { recipes: [manufacture([[TRIT, 100]], { out: 200 })] }),
+    2: item(TRIT),
+  };
+  const prices = { 1: { sell: 5000, buy: 4500 }, 3: { sell: 100, buy: 90 }, 2: { sell: 10, buy: 8 } };
+  const result = run({ nodes, prices, adjusted: { 2: 10 }, settings: { productId: 1, qty: 1, mode: 'make', batchMode: 'exact' } });
+  const intermediate = result.root.children[0];
+  assert.equal(intermediate.kind, 'make');
+  near(intermediate.detail.surplusCredit, 199 * NET(90));
+  near(intermediate.detail.surplusCreditApplied + intermediate.detail.surplusExcess, 199 * NET(90));
+  assert.equal(intermediate.cost, 0);
+  assert.ok(intermediate.detail.surplusCreditApplied > 0 && intermediate.detail.surplusExcess > 0);
+  assert.ok(result.summary.unitCost > 0 && result.summary.unitCost < 5000); // 只剩成品自身的安装费
+  near(result.summary.excess, intermediate.detail.surplusExcess);
+  near(result.summary.profit, result.summary.sale.net - result.summary.totalCost + result.summary.excess);
+});
+
+test('未精炼路线的副产品 / 余量抵扣也不把成本抵成负数', () => {
+  const reprocess = { sources: { 30: [31] }, entries: { 31: { b: 1, k: 'unrefined', m: [[30, 73], [32, 173]], n: 'Unrefined', z: '' } } };
+  const nodes = {
+    1: item(1, { recipes: [manufacture([[30, 1]])] }),
+    30: item(30, { recipes: [reaction([[4, 100], [5, 100]])] }),
+    31: item(31, { tradable: false, recipes: [manufacture([[4, 1]])] }),
+    4: item(4),
+    5: item(5),
+    32: item(32),
+  };
+  // 副产品 32 和余量 30 的买价很高，抵扣远超所用的 1 个中间物 31 的成本
+  const prices = { 1: { sell: 1e6, buy: 9e5 }, 30: { sell: 1000, buy: 900 }, 4: { sell: 1, buy: 0.9 }, 5: { sell: 100, buy: 90 }, 32: { sell: 1000, buy: 900 } };
+  const settings = { productId: 1, qty: 1, mode: 'auto' };
+  const pinned = run({ nodes, prices, adjusted: { 4: 10, 5: 100 }, reprocess, settings, decisions: { 30: { kind: 'refine', src: 31 } } });
+  const viaUnrefined = pinned.root.children[0];
+  assert.equal(viaUnrefined.kind, 'refine');
+  assert.ok(viaUnrefined.detail.credit > 0);
+  assert.ok(viaUnrefined.detail.surplusCredit > 0);
+  assert.equal(viaUnrefined.cost, 0);
+  assert.ok(viaUnrefined.detail.surplusExcess > 0);
+  near(viaUnrefined.detail.surplusExcess, viaUnrefined.detail.credit + viaUnrefined.detail.surplusCredit - viaUnrefined.children[0].cost);
+  assert.ok(viaUnrefined.detail.creditApplied <= viaUnrefined.detail.credit);
+  assert.ok(pinned.summary.unitCost >= 0);
+  near(pinned.summary.excess, viaUnrefined.detail.surplusExcess);
+  near(pinned.summary.profit, pinned.summary.sale.net - pinned.summary.totalCost + pinned.summary.excess);
 });
 
 test('行星开发：一路做到行星原料，原料按一级行星产物的市价折算', () => {

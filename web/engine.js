@@ -10,6 +10,8 @@
  * 几个关键口径（都由 settings 控制，默认值见 rules.js 的 defaultSettings）：
  *  - 中间产物“按比例折算”：需要 0.2 个反应产物就只算 0.2 个的料，不产生余量，单件成本与产量无关；
  *    只有成品本身按真实的整数 run 计算。可以切换成“按整批计算”，此时多出来的产物按买一价抵扣。
+ *  - 抵扣（多生产出的余量、未精炼路线的副产品、提炼盈余）最多把该工序的成本抵到 0，不会抵成负成本；
+ *    超出成本的抵扣额记为“余料盈余”，单独计入利润。
  *  - 安装费、材料取整、发明、提炼、税费等公式见 rules.js，出处也在那里。
  */
 import {
@@ -45,10 +47,11 @@ const FAMILY_KEYS = Object.keys(REFINE_FAMILIES);
 const MAX_PASSES = 8;
 const UNIT_TOLERANCE = 0.002;
 
-/** 一个成品自己的成本构成：采购、提炼、安装费、发明、关税、抵扣。 */
+/** 一个成品自己的成本构成：采购、提炼、安装费、发明、关税、抵扣、余料盈余。 */
 function costBreakdown(root) {
-  const b = { purchases: 0, refine: 0, fees: 0, bpc: 0, piTax: 0, credits: 0 };
+  const b = { purchases: 0, refine: 0, fees: 0, bpc: 0, piTax: 0, credits: 0, excess: 0 };
   walkPost(root, (n) => {
+    if (n.excess > 0) b.excess += n.excess;
     if (n.kind === 'buy') b.purchases += n.cost;
     else if (n.kind === 'refine') {
       if (n.viaFamily) b.refine += n.cost;
@@ -57,7 +60,7 @@ function costBreakdown(root) {
       b.fees += n.detail.fee ?? 0;
       b.piTax += n.detail.piTax ?? 0;
       b.bpc += n.detail.bpc?.total ?? 0;
-      b.credits += n.detail.surplusCredit ?? 0;
+      b.credits += n.detail.surplusCreditApplied ?? n.detail.surplusCredit ?? 0;
     }
   });
   return b;
@@ -343,7 +346,12 @@ export function calculate(input) {
         const value = sellValue(node.id, produced - qty);
         if (value != null) surplusCredit = (produced - qty) * value;
       }
-      const own = fee + (bpc?.total ?? 0) + piTax - surplusCredit;
+      // 余量抵扣最多抵到本工序成本为 0，超出部分记为余料盈余（仍计入利润，但不把成本抵成负数）
+      const fees = fee + (bpc?.total ?? 0) + piTax;
+      const base = children.reduce((sum, c) => sum + c.cost, 0) + fees;
+      const appliedCredit = Math.min(surplusCredit, Math.max(0, base));
+      const excess = surplusCredit - appliedCredit;
+      const own = fees - appliedCredit;
       return {
         kind: 'make',
         recipe: index,
@@ -351,8 +359,9 @@ export function calculate(input) {
         available: true,
         children,
         own,
-        cost: children.reduce((sum, c) => sum + c.cost, 0) + own,
-        detail: { ...detail, bpc, surplusCredit, surplusQty: S.creditSurplus ? Math.max(0, produced - qty) : 0 },
+        excess,
+        cost: base - appliedCredit,
+        detail: { ...detail, bpc, surplusCredit, surplusCreditApplied: appliedCredit, surplusExcess: excess, surplusQty: S.creditSurplus ? Math.max(0, produced - qty) : 0 },
       };
     };
 
@@ -381,7 +390,12 @@ export function calculate(input) {
         const value = sellValue(node.id, produced - qty);
         if (value != null) surplusCredit = (produced - qty) * value;
       }
-      const own = -credit - surplusCredit;
+      // 副产品与余量抵扣最多抵到所用中间物的成本为 0，超出部分记为余料盈余
+      const rawCredit = credit + surplusCredit;
+      const applied = Math.min(rawCredit, Math.max(0, child.cost));
+      const excess = rawCredit - applied;
+      const creditApplied = Math.min(credit, applied);
+      const own = -applied;
       return {
         kind: 'refine',
         family: null,
@@ -390,8 +404,9 @@ export function calculate(input) {
         manual: true, // 只在用户指定时选用
         children: [child],
         own,
-        cost: child.cost + own,
-        detail: { activity: 'unrefined', srcId, batches, units: batches * entry.b, yield: unrefinedYield, byproducts, credit, surplusCredit },
+        excess,
+        cost: child.cost - applied,
+        detail: { activity: 'unrefined', srcId, batches, units: batches * entry.b, yield: unrefinedYield, byproducts, credit, surplusCredit, creditApplied, surplusCreditApplied: applied - creditApplied, surplusExcess: excess },
       };
     };
 
@@ -473,6 +488,8 @@ export function calculate(input) {
         options,
         detail: chosen.detail ?? (chosen.kind === 'refine' && chosen.family ? { activity: 'family' } : null),
         children: chosen.children ?? [],
+        /** 余料盈余：抵扣超过本工序成本的部分（单独计入利润，不抵成负成本） */
+        excess: chosen.excess ?? 0,
         // own = 该节点自身产生的费用（不含子节点）；购买节点的自身费用就是它的采购成本
         own: chosen.kind === 'buy' ? chosen.cost : (chosen.own ?? 0),
         unitCost: chosen.available ? chosen.cost / qty : 0,
@@ -523,9 +540,13 @@ export function calculate(input) {
       });
       plan.informational = !demands[family].used.size; // 仅作参考：工艺树里这类产物当前都是购买的
       for (const id of plan.unrefinable) state.unit.delete(id); // 没有可购买的原料：这种产物只能购买
-      plan.surplusCredit = 0;
-      if (S.creditByproducts) for (const m of plan.materials) plan.surplusCredit += m.surplus * (sellValue(m.id, m.surplus) ?? 0);
-      plan.netCost = plan.oreCost - plan.surplusCredit;
+      let rawSurplus = 0;
+      if (S.creditByproducts) for (const m of plan.materials) rawSurplus += m.surplus * (sellValue(m.id, m.surplus) ?? 0);
+      // 提炼盈余最多把原料成本抵到 0，超出部分记为余料盈余
+      const appliedSurplus = Math.min(rawSurplus, Math.max(0, plan.oreCost));
+      plan.surplusCredit = appliedSurplus;
+      plan.surplusExcess = rawSurplus - appliedSurplus;
+      plan.netCost = plan.oreCost - appliedSurplus;
       // 把总成本按市价占比分摊到各种产物，得到单位提炼成本
       const weights = new Map(plan.materials.map((m) => [m.id, m.demand * (buyUnit(m.id) ?? 0)]));
       const weightSum = [...weights.values()].reduce((a, b) => a + b, 0);
@@ -578,7 +599,7 @@ export function calculate(input) {
   // ---- 汇总 -----------------------------------------------------------------------
   const root = tree.root;
   const taskList = collectTasks(tree.roots, nodes);
-  const totals = { purchases: 0, refine: 0, fees: 0, bpc: 0, piTax: 0, credits: 0, jobSeconds: 0, jobs: 0 };
+  const totals = { purchases: 0, refine: 0, fees: 0, bpc: 0, piTax: 0, credits: 0, excess: 0, jobSeconds: 0, jobs: 0 };
   const purchases = new Map();
   const finalUnit = new Map();
   for (const plan of Object.values(plans)) for (const m of plan.materials) finalUnit.set(m.id, m.unit);
@@ -605,7 +626,13 @@ export function calculate(input) {
   walkPost(root, (n) => {
     if (n.viaFamily && finalUnit.has(n.id)) n.own = n.qty * finalUnit.get(n.id); // 用最终规划的单位成本结算
     n.cost = n.children.reduce((sum, c) => sum + c.cost, 0) + n.own;
+    if (n.cost < 0) {
+      // 兜底：子节点成本在收敛后变小时，抵扣也不能让成本变成负数，超出部分并入余料盈余
+      n.excess = (n.excess ?? 0) - n.cost;
+      n.cost = 0;
+    }
     n.unitCost = n.qty > 0 ? n.cost / n.qty : 0;
+    if (n.excess > 0) totals.excess += n.excess;
     if (n.kind === 'buy') {
       totals.purchases += n.cost;
       addPurchase(n.id, n.qty, n.unitCost);
@@ -624,7 +651,7 @@ export function calculate(input) {
     } else if (n.kind === 'make') {
       totals.fees += n.detail.fee ?? 0;
       totals.piTax += n.detail.piTax ?? 0;
-      totals.credits -= n.detail.surplusCredit ?? 0;
+      totals.credits -= n.detail.surplusCreditApplied ?? n.detail.surplusCredit ?? 0;
       addSurplus(n.id, n.detail.surplusQty ?? 0);
       totals.jobSeconds += n.detail.timeSec ?? 0;
       totals.jobs += 1;
@@ -646,6 +673,7 @@ export function calculate(input) {
       if (unit == null) missing.add(ore.srcId);
       addPurchase(ore.srcId, ore.units, unit ?? 0, entries[ore.srcId]?.k === 'ice' ? 'ice_ore' : entries[ore.srcId]?.k === 'moon' ? 'moon_ore' : 'ore');
     }
+    totals.excess += plan.surplusExcess ?? 0;
     if (S.creditByproducts && usedFamilies.has(plan.family)) for (const m of plan.materials) addSurplus(m.id, m.surplus);
   }
   // 采购量超过该价位挂单量时，实际要吃更深的挂单，成本会高于当前单价
@@ -667,25 +695,47 @@ export function calculate(input) {
   }
 
   const brokerRate = S.saleMode === 'order' ? brokerFeeRate(skills) : 0;
+  // 余料盈余：各成品子树的节点封顶超出部分 + 实际用到的提炼方案里分摊到各成品的部分（按提炼成本占比）
+  const productNodeExcess = tree.roots.map((productRoot) => {
+    let sum = 0;
+    walkPost(productRoot, (n) => {
+      if (n.excess > 0) sum += n.excess;
+    });
+    return sum;
+  });
+  const refinedCosts = tree.roots.map((productRoot) => {
+    let sum = 0;
+    walkPost(productRoot, (n) => {
+      if (n.kind === 'refine' && n.viaFamily) sum += n.cost;
+    });
+    return sum;
+  });
+  const refinedTotal = refinedCosts.reduce((sum, value) => sum + value, 0);
+  const familyExcess = [...usedFamilies].reduce((sum, family) => sum + (plans[family]?.surplusExcess ?? 0), 0);
   const productSummaries = tree.roots.map((productRoot, index) => {
     const { id, qty } = products[index];
     const unit = unitPrice(Number(id), S.saleMode === 'instant' ? 'buy' : 'sell', Number(qty));
     if (unit == null) missing.add(Number(id));
     const gross = (unit ?? 0) * Number(qty);
     const sale = { unit, gross, broker: gross * brokerRate, tax: gross * salesTax, net: gross * (1 - brokerRate - salesTax) };
+    const familyShare = refinedTotal > 0 ? (familyExcess * refinedCosts[index]) / refinedTotal : index === 0 ? familyExcess : 0;
+    const excess = productNodeExcess[index] + familyShare;
     const totalCost = productRoot.cost;
-    const profit = sale.net - totalCost;
+    const profit = sale.net - totalCost + excess;
+    const breakdown = costBreakdown(productRoot);
+    breakdown.excess = excess;
     return {
-      id: Number(id), qty: Number(qty), root: productRoot, totalCost, unitCost: totalCost / Number(qty), sale, profit,
+      id: Number(id), qty: Number(qty), root: productRoot, totalCost, unitCost: totalCost / Number(qty), excess, sale, profit,
       margin: sale.net > 0 ? profit / sale.net : 0, roi: totalCost > 0 ? profit / totalCost : 0, marketUnit: price(Number(id), 'sell'),
-      breakdown: costBreakdown(productRoot),
+      breakdown,
     };
   });
   const sale = productSummaries.reduce((acc, p) => ({ unit: null, gross: acc.gross + p.sale.gross, broker: acc.broker + p.sale.broker, tax: acc.tax + p.sale.tax, net: acc.net + p.sale.net }), { unit: null, gross: 0, broker: 0, tax: 0, net: 0 });
   const single = productSummaries.length === 1 ? productSummaries[0] : null;
   if (single) sale.unit = single.sale.unit; // 只有一个成品时，合计就是它自己
   const totalCost = productSummaries.reduce((sum, p) => sum + p.totalCost, 0);
-  const profit = sale.net - totalCost;
+  const excess = totals.excess;
+  const profit = sale.net - totalCost + excess;
   const rawGroups = new Map();
   for (const p of purchases.values()) {
     const group = rawGroups.get(p.cls) ?? { cls: p.cls, label: CLASS_LABELS[p.cls] ?? p.cls, items: [], cost: 0 };
@@ -707,6 +757,8 @@ export function calculate(input) {
       qty: single?.qty ?? null,
       totalCost,
       unitCost: single ? single.unitCost : null,
+      /** 余料盈余：抵扣超过成本的部分（不计入成本，但计入利润） */
+      excess,
       sale,
       profit,
       margin: sale.net > 0 ? profit / sale.net : 0,

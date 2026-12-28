@@ -1,5 +1,5 @@
 /** 页面逻辑：加载数据、保存状态、把设置和计算结果接到界面上。 */
-import { debounce, fmtTime, h } from './format.js';
+import { debounce, fmtIsk, fmtTime, h } from './format.js';
 import { calculate } from './engine.js';
 import { defaultCharacter, defaultSettings, estimateFill, mergeSettings, normalizeCharacter, robustPrice } from './rules.js';
 import { planSchedule } from './schedule.js';
@@ -253,6 +253,7 @@ function renderStatus(result) {
   if (result.summary.thinPurchases.length) notes.push(`${result.summary.thinPurchases.length} 种物品的采购量超过了卖单价位的挂单量（${result.summary.thinPurchases.slice(0, 4).map(nameOf).join('、')}${result.summary.thinPurchases.length > 4 ? ' 等' : ''}），实际采购价会更高。`);
   if (result.summary.thinMarket.length) notes.push(`${result.summary.thinMarket.length} 种物品的抵扣数量超过了买单价位的挂单量（${result.summary.thinMarket.slice(0, 4).map(nameOf).join('、')}${result.summary.thinMarket.length > 4 ? ' 等' : ''}），这部分实际抵扣会低于买一价。`);
   if (Object.values(result.refinePlans).some((plan) => !plan.converged)) notes.push('提炼方案迭代未完全收敛，显示的是已找到的最佳可行方案。');
+  if (result.summary.excess > 0.005) notes.push(`余料盈余 ${fmtIsk(result.summary.excess)} ISK（多生产产物 / 副产品卖出后超出成本的部分）已单独计入利润，单件成本最低显示为 0。`);
   showStatus(notes.join(' ') || null);
 }
 
