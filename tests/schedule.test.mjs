@@ -155,7 +155,7 @@ test('任务汇总：同一物品的工序合并，先后关系保留，T2 补�
   assert.deepEqual([...by['m:2:0'].next].sort(), ['m:1:0', 'm:3:0']);
   assert.equal(by['m:1:0'].needs[0], 'm:2:0');
   assert.equal(by['c:4'].runs, 1); // 2 张蓝图副本 × 平均 0.5 次尝试... 即每张副本 1 / 成功率 = 2 次
-  assert.equal(by['i:4'].maxRuns, 1);
+  assert.equal(by['i:4'].maxRuns, 500); // 发明单个任务最多 500 run（每个 run 是一次尝试）
   assert.deepEqual(by['m:4:0'].needs, ['i:4']);
   assert.deepEqual(by['i:4'].needs, ['c:4']);
   assert.equal(droppedEdges, 0);
@@ -232,4 +232,76 @@ test('高级技能的前置：基础技能不足时自动归零，时间加成�
   assert.equal(slots.skills.advancedMassProduction, 0);
   assert.equal(slots.skills.advancedMassReactions, 0);
   assert.equal(slots.skills.advancedLaboratoryOperation, 0);
+});
+
+test('科学任务按整数 run 成批拆分到各科学槽，不会拆成一次一个碎片', () => {
+  const full = char('m', { massProduction: 0, laboratoryOperation: 5, advancedLaboratoryOperation: 5 }); // 11 个科学槽
+  // 发明 202 次（每次尝试消耗 1 run，单任务上限 500）
+  const invention = planSchedule([task('i:1', 202, { activity: 'invention', maxRuns: 500, baseTime: 3600 })], [full]);
+  const chunks = invention.scheduled[0].chunks;
+  assert.equal(chunks.length, 11); // 分到 11 个科学槽各一批，而不是 202 个 1 run 任务
+  assert.ok(chunks.every((c) => Number.isInteger(c.runs) && c.runs >= 1 && c.runs <= 500));
+  assert.equal(chunks.reduce((sum, c) => sum + c.runs, 0), 202);
+  assert.equal(new Set(chunks.map((c) => c.slot)).size, 11);
+  near(invention.makespan, 19 * 3600); // 每份 18~19 run，最长一份 19 run
+  // 拷贝同理：有上限时按整数 run 分批
+  const copying = planSchedule([task('c:1', 25, { activity: 'copying', maxRuns: 600, baseTime: 240 })], [full]);
+  // 分成若干批整数 run（每份 3 run 左右）；同样快时少拆几份
+  assert.ok(copying.scheduled[0].chunks.length >= 1 && copying.scheduled[0].chunks.length <= 11);
+  assert.ok(copying.scheduled[0].chunks.every((c) => Number.isInteger(c.runs) && c.runs >= 1));
+  assert.equal(copying.scheduled[0].chunks.reduce((sum, c) => sum + c.runs, 0), 25);
+});
+
+test('安排周期：有前置的任务同周期接上继续做，独立新任务换线对齐周期起点', () => {
+  const worker = char('w', { massProduction: 1 }); // 2 个制造槽
+  const DAY = 86400;
+  // a 1 小时完成，b 依赖 a：按 1 天周期，b 在 a 完成后立即接着开始（同一周期内）
+  const chained = planSchedule([task('a', 1, { next: ['b'] }), task('b', 1, { needs: ['a'] })], [worker], null, { cycleDays: 1 });
+  assert.equal(scheduledOf(chained, 'a').start, 0);
+  assert.equal(scheduledOf(chained, 'a').finish, 3600);
+  assert.equal(scheduledOf(chained, 'b').start, 3600);
+  assert.equal(scheduledOf(chained, 'b').finish, 7200);
+
+  // 只有一个槽时，两个互不依赖的独立任务：第二件要在槽上换线，对齐到下一个周期起点
+  const single = char('s', { massProduction: 0 });
+  const independent = planSchedule([task('a', 1), task('c', 1)], [single], null, { cycleDays: 1 });
+  assert.equal(scheduledOf(independent, 'a').start, 0);
+  assert.equal(scheduledOf(independent, 'c').start, DAY);
+
+  // 同一任务的连续批次（受单任务上限 100 强制拆成 10 份）不受周期边界影响
+  const many = planSchedule([task('x', 1000, { maxRuns: 100, baseTime: 10 })], [worker], null, { cycleDays: 1 });
+  const x = scheduledOf(many, 'x');
+  assert.equal(x.chunks.length, 10);
+  assert.equal(x.start, 0);
+  // 2 个槽：各 5 份连续 100 run，完成时间 500 × 10 秒，不会每份都等一天
+  assert.equal(x.finish, 500 * 10);
+  // 不设周期时与原来的行为一致（b 紧接着 a 开始）
+  const noCycle = planSchedule([task('a', 1, { next: ['b'] }), task('b', 1, { needs: ['a'] })], [worker]);
+  assert.equal(scheduledOf(noCycle, 'b').start, 3600);
+});
+
+test('周期流水：大订单自动按周期拆批，下游先用第 1 批上游产出开始，不等全部上游完成', () => {
+  // 制造链 a（100 小时）→ 反应链 b（200 小时）；一天一个周期时自然完工 300 小时，拆成多批流水
+  const worker = char('w'); // 制造 1 槽、反应 1 槽
+  const a = task('a', 100, { baseTime: 3600, next: ['b'] });
+  const b = task('b', 200, { activity: 'reaction', baseTime: 3600, needs: ['a'] });
+  const sched = planSchedule([a, b], [worker], null, { cycleDays: 1 });
+  assert.ok(sched.batches > 1, `应自动拆批，实际 batches=${sched.batches}`);
+  // 拆批后的任务 key 带 #i，run 总数守恒
+  const aBatches = sched.scheduled.filter((t) => t.key.startsWith('a#'));
+  const bBatches = sched.scheduled.filter((t) => t.key.startsWith('b#'));
+  assert.equal(aBatches.length, sched.batches);
+  assert.equal(bBatches.length, sched.batches);
+  assert.equal(aBatches.reduce((sum, t) => sum + t.runs, 0), 100);
+  assert.equal(bBatches.reduce((sum, t) => sum + t.runs, 0), 200);
+  assert.ok(bBatches.every((t) => t.batch && t.batch.count === sched.batches));
+  // 流水重叠：b 第 1 批在 a 最后一批完成之前就已经开始（甚至完成）
+  const a0 = scheduledOf(sched, 'a#0');
+  const aLast = scheduledOf(sched, `a#${sched.batches - 1}`);
+  const b0 = scheduledOf(sched, 'b#0');
+  assert.ok(b0.start >= a0.finish);
+  assert.ok(b0.start < aLast.finish, `b#0 应在 a 最后一批结束前开始：${b0.start} vs ${aLast.finish}`);
+  // 比不拆批（自然排程 300 小时 = 1080000 秒）更快
+  const natural = planSchedule([a, b], [worker]);
+  assert.ok(sched.makespan < natural.makespan, `${sched.makespan} < ${natural.makespan}`);
 });

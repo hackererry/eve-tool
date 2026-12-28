@@ -555,6 +555,10 @@ tfoot td { font-weight: 600; border-top: 1px solid var(--baseline); border-botto
 }
 
 .char-skill.is-locked { opacity: 0.55; }
+.cycle-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+.gantt-cycles { min-height: 20px; margin-bottom: 2px; }
+.gantt-cycle-track { display: flex; border-left: 1px solid var(--baseline); background: var(--page); border-radius: 0 4px 4px 0; overflow: hidden; }
+.gantt-cycle { flex: none; padding: 1px 4px; font-size: 11px; color: var(--ink-2); border-right: 1px dashed var(--baseline); white-space: nowrap; overflow: hidden; box-sizing: border-box; }
 .char-apply-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 8px 10px; border: 1px solid var(--border); border-radius: 8px; background: var(--surface); }
 .char-apply-bar .hint { flex: 1 1 260px; margin: 0; }
 .char-apply-bar.is-dirty { border-color: var(--warning); }

@@ -118,6 +118,8 @@ export function defaultSettings() {
     mode: 'buy',
     /** 任务排程是否允许主动拆分到多个任务槽并行（默认 false：按人的操作，每个工序保持连续任务） */
     splitJobs: false,
+    /** 排程的操作周期（天）：新任务尽量在周期起点切换，同一槽连续的同任务合并成批次；0 表示不按周期对齐 */
+    planCycleDays: 1,
     /** 采购计价：sell 卖一价（立即买到） | buy 买一价（挂单收购） */
     buySide: 'sell',
     /** 成品出售：order 挂单 | instant 立即出售 */

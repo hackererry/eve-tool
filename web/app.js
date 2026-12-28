@@ -266,7 +266,10 @@ function recalc() {
     itemTimeSkills,
   });
   state.result = result;
-  state.schedule = planSchedule(result.tasks, state.characters, itemTimeSkills, { allowSplit: !!state.settings.splitJobs });
+  state.schedule = planSchedule(result.tasks, state.characters, itemTimeSkills, {
+    allowSplit: !!state.settings.splitJobs,
+    cycleDays: Number(state.settings.planCycleDays) || 0,
+  });
   renderStatus(result);
   renderSummary($('summary'), result, (id) => state.nodes[id]?.zh || state.nodes[id]?.en || `#${id}`);
   renderPlan(state, planActions());
@@ -326,6 +329,12 @@ function renderPane() {
       discardCharacters: discardCharacterChanges,
       setSplitJobs: (value) => {
         state.settings.splitJobs = !!value;
+        saveSettings();
+        recalc();
+      },
+      setPlanCycleDays: (days) => {
+        const value = Math.max(0.5, Math.min(60, Number(days) || 1));
+        state.settings.planCycleDays = value;
         saveSettings();
         recalc();
       },

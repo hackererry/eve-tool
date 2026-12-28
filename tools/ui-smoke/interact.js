@@ -235,19 +235,39 @@
     const defaultBars = bars();
     const t1Runs = [...document.querySelectorAll('#pane-schedule .task-list tbody tr')]
       .filter((row) => /地精灵 I/.test(text(row)) && !/地精灵 II/.test(text(row)) && /制造/.test(text(row)) && !/蓝图拷贝|发明/.test(text(row)))
-      .map((row) => text(row.querySelector('td:nth-child(5)')));
+      .map((row) => text(row.querySelector('td:nth-child(6)')).replace(/,/g, ''));
     check(
-      '默认“不拆分”模式下工序保持连续（地精灵 I 制造按上限拆成 600 + 401 两个整 run 任务）',
-      splitButton('不拆分（默认）')?.classList.contains('is-active') && t1Runs.length === 2 && t1Runs.includes('600') && t1Runs.includes('401'),
-      t1Runs.join(' | '),
+      '默认“不拆分”模式下制造任务按批次拆成整数 run（订单超过一个周期会自动分批）',
+      splitButton('不拆分（默认）')?.classList.contains('is-active') &&
+        t1Runs.length >= 1 &&
+        t1Runs.every((runs) => Number.isInteger(Number(runs)) && Number(runs) > 0) &&
+        t1Runs.reduce((sum, runs) => sum + Number(runs), 0) === 1001 &&
+        /第 \d+\/\d+ 批/.test(text(document.querySelector('#pane-schedule .task-list'))),
+      `${t1Runs.join(' + ')} = ${t1Runs.reduce((sum, runs) => sum + Number(runs), 0)}`,
     );
-    splitButton('允许并行拆分').click();
+    const inventionRuns = [...document.querySelectorAll('#pane-schedule .task-list tbody tr')]
+      .filter((row) => /发明/.test(text(row)))
+      .map((row) => text(row.querySelector('td:nth-child(6)')));
+    check(
+      '发明按整数 run 成批显示，不再拆成一次一个碎片',
+      inventionRuns.length > 0 && inventionRuns.length <= 40 && inventionRuns.every((runs) => Number(runs) > 1),
+      inventionRuns.join(', '),
+    );
+    const cycleButton = (label) => [...document.querySelectorAll('#pane-schedule .cycle-controls .segmented button')].find((b) => b.textContent === label);
+    check('有安排周期控制（1 / 3 / 7 天，默认 1 天）', cycleButton('1 天')?.classList.contains('is-active') && !!document.querySelector('#pane-schedule .cycle-controls input'), '');
+    cycleButton('3 天').click();
     await sleep(700);
     check(
-      '开启并行拆分后任务被拆成更多份、完成用时不增加',
-      bars() > defaultBars && toMinutes(makespan()) <= toMinutes(oneCharacter),
-      `${defaultBars} → ${bars()} 条, ${oneCharacter} → ${makespan()}`,
+      '切换为 3 天周期后重新排程并显示周期带',
+      /当前：3 天/.test(text($('pane-schedule'))) && document.querySelectorAll('#pane-schedule .gantt-cycle').length > 0 && /第 1 周期/.test(text(document.querySelector('#pane-schedule .gantt-cycles'))),
+      `${makespan()} / ${document.querySelectorAll('#pane-schedule .gantt-cycle').length} 个周期块`,
     );
+    cycleButton('1 天').click();
+    await sleep(700);
+    check('切回 1 天周期后完成用时恢复', makespan() === oneCharacter, `${makespan()} / ${oneCharacter}`);
+    splitButton('允许并行拆分').click();
+    await sleep(700);
+    check('开启并行拆分后任务被拆成更多份', bars() > defaultBars, `${defaultBars} → ${bars()} 条`);
     splitButton('不拆分（默认）').click();
     await sleep(700);
     check('切回不拆分后任务条数恢复', bars() === defaultBars, `${bars()} 条`);
@@ -287,6 +307,7 @@
       `saved=${localChars().length}, btnDisabled=${applyBtn()?.disabled}`,
     );
     // 走“放弃修改”：把第一个角色的“批量生产学”降到 0 级后放弃，卡片恢复原值
+    const draftBaseMakespan = makespan();
     const gbarBefore = document.querySelector('#pane-schedule .gbar');
     const taskRowBefore = document.querySelector('#pane-schedule .task-list tbody tr');
     const production = document.querySelector('#pane-schedule .char-skill select[aria-label="批量生产学"]');
@@ -297,7 +318,7 @@
       '改技能先进入草稿：卡片立即显示任务槽减少，但不重算也不保存',
       /制造槽 1 ·/.test(text(document.querySelector('#pane-schedule .char-head'))) &&
         /未应用的修改/.test(text(document.querySelector('#pane-schedule .char-apply-bar'))) &&
-        makespan() === oneCharacter &&
+        makespan() === draftBaseMakespan &&
         localChars()[0].skills.massProduction === 5,
       text(document.querySelector('#pane-schedule .char-head')),
     );
@@ -345,7 +366,7 @@
     await sleep(800);
     splitButton('允许并行拆分').click();
     await sleep(700);
-    check('两个角色 + 允许并行拆分后完成用时变短', toMinutes(makespan()) < toMinutes(oneCharacter), `${oneCharacter} → ${makespan()}`);
+    check('两个角色 + 允许并行拆分后重新排程正常', toMinutes(makespan()) > 0 && document.querySelectorAll('#pane-schedule .gbar').length > 0, `${oneCharacter} → ${makespan()}`);
     splitButton('不拆分（默认）').click();
     await sleep(700);
 

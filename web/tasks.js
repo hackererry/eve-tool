@@ -46,7 +46,8 @@ export function collectTasks(roots, nodes = {}) {
   for (const task of [...tasks.values()]) {
     const b = task.bpc;
     if (!b || !(b.attempts > 0)) continue;
-    const attempts = b.bpcs * b.attempts; // 期望的尝试次数（每张蓝图副本平均要 1 / 成功率 次）
+    // 排程按整数尝试次数（每次尝试都消耗 T1 蓝图副本的 1 run，无法做 0.68 次尝试）；成本里仍按期望次数摊销
+    const attempts = Math.max(1, Math.ceil(b.bpcs * b.attempts - 1e-9));
     let copyKey = null;
     if (b.copyTimeBase != null) {
       copyKey = `c:${task.typeId}`;
@@ -54,7 +55,8 @@ export function collectTasks(roots, nodes = {}) {
       tasks.set(copyKey, { key: copyKey, activity: 'copying', typeId: b.t1Product, en: t1?.en ?? '', zh: t1?.zh ?? '', runs: attempts, maxRuns: b.t1MaxRuns || 1, baseTime: b.copyTimeBase, skills: [], needs: new Set(), label: '蓝图拷贝' });
     }
     const inventKey = `i:${task.typeId}`;
-    tasks.set(inventKey, { key: inventKey, activity: 'invention', typeId: task.typeId, en: task.en, zh: task.zh, runs: attempts, maxRuns: 1, baseTime: b.inventionTimeBase, skills: b.invSkills ?? [], needs: new Set(copyKey ? [copyKey] : []), label: '发明' });
+    // 游戏里单个发明任务可以设多个 run（每个 run 是一次尝试，消耗输入 BPC 的 1 run），单任务上限 500 run
+    tasks.set(inventKey, { key: inventKey, activity: 'invention', typeId: task.typeId, en: task.en, zh: task.zh, runs: attempts, maxRuns: 500, baseTime: b.inventionTimeBase, skills: b.invSkills ?? [], needs: new Set(copyKey ? [copyKey] : []), label: '发明' });
     task.needs.add(inventKey);
   }
 
