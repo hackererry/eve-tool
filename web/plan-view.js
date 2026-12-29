@@ -67,7 +67,17 @@ export function renderPlanBar(container, state, actions) {
   }
 
   container.replaceChildren(
-    h('div', { class: 'plan-head' }, h('strong', null, '方案'), h('span', { class: 'muted' }, active ? '改动自动保存' : '未保存到方案库')),
+    h(
+      'div',
+      { class: 'plan-head' },
+      h('strong', null, '方案'),
+      h(
+        'div',
+        { class: 'plan-head-actions' },
+        h('span', { class: 'muted' }, active ? '改动自动保存' : '未保存到方案库'),
+        h('span', { id: 'plan-sync', class: 'muted sync-badge' }, ''),
+      ),
+    ),
     select,
     editRow,
     h(

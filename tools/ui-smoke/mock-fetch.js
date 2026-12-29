@@ -2,10 +2,22 @@
 // Any request that is not part of the snapshot is answered with a 404 and shown in the console.
 (() => {
   const mock = window.__MOCK;
+  // 模拟服务端工作区存储：GET 取当前内容，PUT 校验 baseRev 后递增 rev 保存
+  let workspace = { version: 1, rev: 0, updatedAt: null, state: null, plans: null };
+  // 模拟热门成品后台同步：同一时间只能有一个任务
+  let hotSync = { state: 'idle', message: '', startedAt: null, finishedAt: null };
+  const hotStatus = () => ({ ...hotSync, cacheAvailable: true, cachedAt: mock.hot.generatedAt });
   const answer = (status, body) => Promise.resolve(new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } }));
   window.fetch = async (path, init = {}) => {
     const url = new URL(path, 'http://mock.local');
     const route = `${init.method ?? 'GET'} ${url.pathname}`;
+    if (route === 'GET /api/workspace') return answer(200, workspace);
+    if (route === 'PUT /api/workspace') {
+      const body = JSON.parse(init.body ?? 'null');
+      if (!body || body.baseRev !== workspace.rev) return answer(409, { error: '数据已被其他页面或设备更新', workspace });
+      workspace = { version: 1, rev: workspace.rev + 1, updatedAt: new Date().toISOString(), state: body.state ?? null, plans: body.plans ?? null };
+      return answer(200, { rev: workspace.rev, updatedAt: workspace.updatedAt });
+    }
     if (route === 'GET /api/meta') return answer(200, mock.meta);
     if (route === 'GET /api/search') {
       // 与服务端类似：不区分大小写和空格，按英文 / 中文名过滤，越接近的越靠前
@@ -49,7 +61,16 @@
       });
     }
     if (route === 'GET /api/low-index') return answer(200, mock.lowIndex);
-    if (route === 'GET /api/hot-products') return answer(200, mock.hot);
+    if (route === 'GET /api/hot-products') return answer(200, { available: true, data: mock.hot, sync: hotStatus() });
+    if (route === 'GET /api/hot-products/status') return answer(200, { sync: hotStatus() });
+    if (route === 'POST /api/hot-products/sync') {
+      if (hotSync.state === 'running') return answer(409, { error: '热门成品正在同步中，请稍候', sync: hotStatus() });
+      hotSync = { state: 'running', message: '正在同步热门成品数据…', startedAt: new Date().toISOString(), finishedAt: null };
+      setTimeout(() => {
+        hotSync = { state: 'done', message: '已同步 4 种物品', startedAt: hotSync.startedAt, finishedAt: new Date().toISOString() };
+      }, 150);
+      return answer(202, { started: true, sync: hotStatus() });
+    }
     if (route === 'GET /api/sde/status') return answer(200, { state: 'idle', message: '', current: mock.meta.sde.release });
     console.error(`ui-smoke: 没有模拟的接口 ${route}`);
     return answer(404, { error: `mock 没有这个接口: ${route}` });

@@ -503,6 +503,12 @@
     check('舰船类出现在榜单里', hotRowTexts().some((t) => /Rifter/.test(t ?? '')), hotRowTexts().filter((t) => /Rifter/.test(t ?? ''))[0]?.slice(0, 80));
     check('默认按近 7 天日均销量排序', /Abatis/.test(text(hotRows()[0])), hotRowTexts()[0]?.slice(0, 60));
     check('面板显示口径说明与买单量列', /The Forge.*Jita.*买单量已剔除价格异常/.test(text(document.querySelector('#hot-panel .hot-head'))) && /站内买单量/.test(text(document.querySelector('#hot-panel thead'))), text(document.querySelector('#hot-panel thead'))?.slice(0, 100));
+    check(
+      '面板显示拉取时间与“同步数据”按钮',
+      /拉取时间：\d{4}\/\d{1,2}\/\d{1,2}/.test(text(document.querySelector('#hot-panel'))) &&
+        [...document.querySelectorAll('#hot-panel .hot-head-actions button')].some((b) => b.textContent === '同步数据' && !b.disabled),
+      text(document.querySelector('#hot-panel .hot-meta')),
+    );
 
     [...document.querySelectorAll('#hot-panel .hot-sort button')].find((b) => b.textContent === '总榜').click();
     await sleep(150);

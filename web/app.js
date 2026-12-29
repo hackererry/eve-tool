@@ -8,6 +8,7 @@ import { initTooltip, renderCost, renderRaw, renderRefine, renderSummary, render
 import { renderPlan, renderPlanBar, renderProductPicker } from './plan-view.js';
 import { renderHotPanel } from './hot-view.js';
 import {
+  PLANS_KEY,
   activePlan,
   createPlan,
   deletePlan,
@@ -63,24 +64,40 @@ const state = {
   searchItems: [],
   /** 本地保存的方案库（见 plans.js） */
   plans: emptyStore(),
+  /** 服务端工作区的版本号（每次保存递增）；0 表示服务器上还没有数据 */
+  workspaceRev: 0,
+  /** 服务器是否启用工作区存储（旧版服务或接口不可用时为 false，只存浏览器本地） */
+  workspaceEnabled: true,
+  /** 同步状态：synced / offline / local */
+  syncStatus: 'synced',
   /** 方案栏里的名称输入状态：{ mode: 'saveAs' | 'rename', value } */
   planEdit: null,
   /** 热门成品排行榜面板 */
-  hot: { open: false, loading: false, error: null, data: null, view: 'category', sort: 'avg7', category: '', tech: '' },
+  hot: { open: false, loading: false, error: null, data: null, sync: null, view: 'category', sort: 'avg7', category: '', tech: '' },
 };
 let form = null;
 
 // ---- 接口 -----------------------------------------------------------------------
-async function api(path, { method = 'GET' } = {}) {
-  const res = await fetch(path, { method, headers: { Accept: 'application/json' } });
-  let body = null;
+async function api(path, { method = 'GET', body, keepalive = false } = {}) {
+  const res = await fetch(path, {
+    method,
+    headers: { Accept: 'application/json', ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}) },
+    body: body !== undefined ? JSON.stringify(body) : undefined,
+    keepalive,
+  });
+  let data = null;
   try {
-    body = await res.json();
+    data = await res.json();
   } catch {
-    body = null;
+    data = null;
   }
-  if (!res.ok) throw new Error(body?.error ?? `HTTP ${res.status}`);
-  return body;
+  if (!res.ok) {
+    const err = new Error(data?.error ?? `HTTP ${res.status}`);
+    err.status = res.status;
+    err.body = data;
+    throw err;
+  }
+  return data;
 }
 
 function chunk(list, size) {
@@ -231,16 +248,144 @@ function discardCharacterChanges() {
 function persistNow() {
   try {
     localStorage.setItem(STORAGE_KEY, JSON.stringify({ settings: state.settings, hubId: state.hubId, products: state.products, decisions: state.decisions, system: state.system }));
+    localStorage.setItem(CHARACTERS_KEY, JSON.stringify(state.characters));
   } catch {
     /* 存不下就算了，不影响使用 */
   }
   if (state.plans.activeId) {
     state.plans = updatePlan(state.plans, state.plans.activeId, snapshotState(state));
-    writePlanStore(state.plans);
+    storePlans();
+  } else {
+    queueWorkspaceSync();
   }
 }
 
 const saveSettings = debounce(persistNow, 300);
+
+// ---- 服务端工作区同步 ----------------------------------------------------------------
+/** 把方案库写入浏览器本地存储，并排队同步到服务器。 */
+function storePlans() {
+  writePlanStore(state.plans);
+  queueWorkspaceSync();
+}
+
+function updateSyncBadge() {
+  const el = $('plan-sync');
+  if (!el) return;
+  const labels = { synced: '已同步到服务器', offline: '同步失败，暂存本地', local: '仅保存在浏览器本地' };
+  el.textContent = labels[state.syncStatus] ?? '';
+  el.title =
+    state.syncStatus === 'synced'
+      ? '设置、角色与方案会自动保存到服务器（data/workspace.json）'
+      : state.syncStatus === 'local'
+        ? '服务器未启用工作区存储，只保存在当前浏览器'
+        : '服务器暂时不可用，改动已保存在浏览器本地，稍后自动重试';
+  el.classList.toggle('is-offline', state.syncStatus !== 'synced');
+}
+
+function setSyncStatus(status) {
+  if (state.syncStatus === status) return;
+  state.syncStatus = status;
+  updateSyncBadge();
+}
+
+let workspacePushing = false;
+let workspaceDirty = false;
+
+function workspaceStatePayload() {
+  return {
+    settings: state.settings,
+    hubId: state.hubId,
+    products: state.products,
+    decisions: state.decisions,
+    system: state.system,
+    characters: state.characters,
+  };
+}
+
+function queueWorkspaceSync() {
+  if (!state.workspaceEnabled) return;
+  workspaceDirty = true;
+  saveWorkspace();
+}
+
+/** 把当前工作区推送到服务器；并发修改时以当前页面为准覆盖并提示。 */
+async function pushWorkspace({ keepalive = false } = {}) {
+  if (!state.workspaceEnabled) return;
+  if (workspacePushing) {
+    workspaceDirty = true;
+    return;
+  }
+  workspacePushing = true;
+  workspaceDirty = false;
+  const payload = { baseRev: state.workspaceRev, state: workspaceStatePayload(), plans: state.plans };
+  try {
+    let result;
+    try {
+      result = await api('/api/workspace', { method: 'PUT', body: payload, keepalive });
+    } catch (err) {
+      if (err.status === 409 && err.body?.workspace) {
+        // 其他页面 / 设备先保存过：用最新的 rev 再提交一次，当前页面的内容优先
+        state.workspaceRev = err.body.workspace.rev ?? 0;
+        toast('服务器上的数据已被其他页面或设备修改，已用当前页面内容覆盖', { error: true });
+        result = await api('/api/workspace', { method: 'PUT', body: { ...payload, baseRev: state.workspaceRev }, keepalive });
+      } else if (err.status === 503 || err.status === 404) {
+        state.workspaceEnabled = false;
+        setSyncStatus('local');
+        return;
+      } else throw err;
+    }
+    state.workspaceRev = result.rev;
+    setSyncStatus('synced');
+  } catch (err) {
+    setSyncStatus('offline');
+    console.warn('工作区同步失败:', err.message ?? err);
+  } finally {
+    workspacePushing = false;
+    if (workspaceDirty && state.workspaceEnabled) saveWorkspace();
+  }
+}
+
+const saveWorkspace = debounce(() => void pushWorkspace(), 400);
+
+/** 启动时从服务器读取工作区；有数据时覆盖浏览器缓存，沿用原来的加载逻辑。 */
+async function loadServerWorkspace() {
+  let ws;
+  try {
+    ws = await api('/api/workspace');
+  } catch (err) {
+    if (err.status === 503 || err.status === 404) {
+      state.workspaceEnabled = false;
+      setSyncStatus('local');
+    } else {
+      // 读取失败时不要盲目推送本地数据，避免覆盖服务器上更新的内容
+      state.workspaceEnabled = false;
+      setSyncStatus('offline');
+    }
+    return false;
+  }
+  if (!ws?.rev) return false;
+  state.workspaceRev = ws.rev;
+  if (ws.state) {
+    try {
+      localStorage.setItem(
+        STORAGE_KEY,
+        JSON.stringify({ settings: ws.state.settings ?? {}, hubId: ws.state.hubId, products: ws.state.products ?? [], decisions: ws.state.decisions ?? {}, system: ws.state.system ?? null }),
+      );
+      if (Array.isArray(ws.state.characters)) localStorage.setItem(CHARACTERS_KEY, JSON.stringify(ws.state.characters));
+    } catch {
+      /* 本地存储不可用不影响使用服务器数据 */
+    }
+  }
+  if (ws.plans) {
+    try {
+      localStorage.setItem(PLANS_KEY, JSON.stringify(ws.plans));
+    } catch {
+      /* 同上 */
+    }
+  }
+  return true;
+}
 
 // ---- 计算 -----------------------------------------------------------------------
 function recalc() {
@@ -375,6 +520,7 @@ const systemLabel = (system) => (system ? (system.zh && system.zh !== system.en 
 
 function renderPlanBarSection() {
   renderPlanBar($('plan-bar'), state, planBarActions());
+  updateSyncBadge();
 }
 
 function planBarActions() {
@@ -430,7 +576,7 @@ function switchPlan(id) {
   if ((state.plans.activeId ?? null) === (id ?? null)) return;
   persistNow();
   state.plans = selectPlan(state.plans, id);
-  writePlanStore(state.plans);
+  storePlans();
   state.planEdit = null;
   const plan = activePlan(state.plans);
   if (!plan) {
@@ -446,7 +592,7 @@ function switchPlan(id) {
 function savePlanAs(name) {
   state.planEdit = null;
   state.plans = createPlan(state.plans, name, snapshotState(state));
-  writePlanStore(state.plans);
+  storePlans();
   renderPlanBarSection();
   toast(`已保存方案「${activePlan(state.plans)?.name ?? name}」`);
 }
@@ -456,7 +602,7 @@ function renameActivePlan(name) {
   if (!id) return;
   state.planEdit = null;
   state.plans = renamePlan(state.plans, id, name);
-  writePlanStore(state.plans);
+  storePlans();
   renderPlanBarSection();
   toast(`已重命名为「${activePlan(state.plans)?.name ?? name}」`);
 }
@@ -466,7 +612,7 @@ function deleteActivePlan() {
   if (!plan) return;
   state.planEdit = null;
   state.plans = deletePlan(state.plans, plan.id);
-  writePlanStore(state.plans);
+  storePlans();
   renderPlanBarSection();
   toast(`已删除方案「${plan.name}」，当前内容保留为未保存状态`);
 }
@@ -489,7 +635,7 @@ async function importPlanFile(file) {
     const { name, data } = parsePlanJson(await file.text(), state.meta);
     persistNow();
     state.plans = createPlan(state.plans, name, data);
-    writePlanStore(state.plans);
+    storePlans();
     const plan = activePlan(state.plans);
     state.planEdit = null;
     applyStateData(plan.data);
@@ -688,7 +834,8 @@ function renderHotPanelSection() {
 function hotActions() {
   return {
     close: () => closeHotPanel(),
-    refresh: () => void fetchHot(true),
+    reload: () => void fetchHot(),
+    sync: () => void startHotSync(),
     view: (mode) => {
       state.hot.view = mode === 'all' ? 'all' : 'category';
       renderHotPanelSection();
@@ -712,26 +859,83 @@ function hotActions() {
 function openHotPanel() {
   state.hot.open = true;
   renderHotPanelSection();
-  if (!state.hot.data && !state.hot.loading) void fetchHot(false);
+  void fetchHot();
 }
 
 function closeHotPanel() {
   if (!state.hot.open) return;
   state.hot.open = false;
+  stopHotPoll();
   renderHotPanelSection();
 }
 
-async function fetchHot(refresh) {
+let hotPollTimer = null;
+function stopHotPoll() {
+  if (hotPollTimer) {
+    clearInterval(hotPollTimer);
+    hotPollTimer = null;
+  }
+}
+
+function startHotPoll() {
+  if (hotPollTimer) return;
+  hotPollTimer = setInterval(() => void pollHotSync(), 2000);
+}
+
+/** 只读取服务端已经拉取好的缓存数据，不会触发后台拉取。 */
+async function fetchHot() {
   state.hot.loading = true;
   state.hot.error = null;
-  renderHotPanelSection();
+  if (state.hot.open) renderHotPanelSection();
   try {
-    state.hot.data = await api(`/api/hot-products${refresh ? '?refresh=1' : ''}`);
+    const res = await api('/api/hot-products');
+    state.hot.data = res.data ?? null;
+    state.hot.sync = res.sync ?? null;
+    if (res.sync?.state === 'running') startHotPoll();
   } catch (err) {
     state.hot.error = err.message;
   } finally {
     state.hot.loading = false;
-    renderHotPanelSection();
+    if (state.hot.open) renderHotPanelSection();
+  }
+}
+
+/** 人工触发后台同步；服务端保证同一时间只跑一个任务。 */
+async function startHotSync() {
+  if (state.hot.sync?.state === 'running') return;
+  state.hot.error = null;
+  try {
+    const res = await api('/api/hot-products/sync', { method: 'POST' });
+    state.hot.sync = res.sync ?? state.hot.sync;
+    startHotPoll();
+  } catch (err) {
+    if (err.status === 409 && err.body?.sync) {
+      state.hot.sync = err.body.sync;
+      startHotPoll();
+    } else {
+      state.hot.error = err.message;
+      toast(`触发同步失败：${err.message}`, { error: true });
+    }
+  }
+  if (state.hot.open) renderHotPanelSection();
+}
+
+async function pollHotSync() {
+  try {
+    const { sync } = await api('/api/hot-products/status');
+    state.hot.sync = sync ?? state.hot.sync;
+    if (sync && sync.state !== 'running') {
+      stopHotPoll();
+      if (state.hot.open) {
+        await fetchHot();
+        if (sync.state === 'error') toast(sync.message || '热门成品同步失败', { error: true });
+        else toast(sync.message || '热门成品数据已同步');
+      }
+      return;
+    }
+    if (state.hot.open) renderHotPanelSection();
+  } catch {
+    stopHotPoll();
   }
 }
 
@@ -843,6 +1047,8 @@ async function boot() {
     showStatus(`无法连接本地服务：${err.message}`, true);
     return;
   }
+  // 优先从服务器恢复工作区；服务器为空的第一次启动则沿用浏览器本地数据，并在稍后迁移上去
+  const hadServerData = await loadServerWorkspace();
   // 优先恢复方案库里的活动方案；没有方案时沿用旧的单一自动保存状态
   state.plans = loadPlanStore();
   const savedPlan = activePlan(state.plans);
@@ -857,6 +1063,7 @@ async function boot() {
   if (!state.products.length) state.products = [{ id: DEFAULT_PRODUCT, qty: 1 }];
   state.currentProductId = initial.view ?? (state.products.some((p) => p.id === state.currentProductId) ? state.currentProductId : state.products[0].id);
   if (MODES.includes(initial.mode)) state.settings.mode = initial.mode;
+  if (!hadServerData && state.workspaceEnabled) void pushWorkspace();
 
   const hubSelect = $('hub');
   hubSelect.replaceChildren(...state.meta.hubs.map((hub) => h('option', { value: hub.id }, `${hub.zh} · ${hub.name}`)));
@@ -957,6 +1164,10 @@ async function boot() {
 
   if (TAB_NAMES.includes(initial.tab)) showTab(initial.tab);
   state.expanded = new Set(['r', ...'0123456789'.split('')]); // 默认展开到第二层
+  // 关闭 / 刷新页面时把还没发出去的改动尽快送出去
+  window.addEventListener('pagehide', () => {
+    if (state.workspaceEnabled && workspaceDirty) void pushWorkspace({ keepalive: true });
+  });
   await loadProducts();
 }
 

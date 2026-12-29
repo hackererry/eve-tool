@@ -1,5 +1,6 @@
-# 本地生成的运行时数据（价格缓存、热门榜单等）
+# 本地生成的运行时数据（价格缓存、热门榜单、服务端保存的工作区等）
 data/cache/
+data/workspace.json
 
 # 本地工具与编辑器的个人配置
 .claude/settings.local.json

@@ -7,7 +7,7 @@
  * 只监听本机回环地址；所有文件均为 UTF-8。
  */
 import { spawn } from 'node:child_process';
-import { existsSync, readFileSync, statSync } from 'node:fs';
+import { appendFileSync, existsSync, readFileSync, statSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { dirname, extname, join, normalize, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -15,6 +15,7 @@ import { importSde } from '../tools/import-sde.mjs';
 import { HotProductsService } from './hot.mjs';
 import { HUBS, MarketDataService } from './prices.mjs';
 import { Sde } from './sde.mjs';
+import { WorkspaceConflictError, WorkspaceStore, WorkspaceValidationError } from './workspace.mjs';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const WEB_DIR = join(ROOT, 'web');
@@ -41,16 +42,52 @@ class HttpError extends Error {
 }
 
 function parseArgs(argv) {
-  const args = { port: 8765, host: '127.0.0.1', open: true };
+  const envAccessLog = process.env.ACCESS_LOG;
+  const accessLog = envAccessLog !== '0' && envAccessLog !== 'false';
+  const args = { port: 8765, host: '127.0.0.1', open: true, accessLog, accessLogFile: process.env.ACCESS_LOG_FILE || '' };
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
     if (arg === '--no-open') args.open = false;
     else if (arg === '--port') args.port = Number(argv[++i]);
     else if (arg.startsWith('--port=')) args.port = Number(arg.slice(7));
     else if (arg === '--host') args.host = argv[++i];
+    else if (arg === '--access-log') args.accessLog = true;
+    else if (arg === '--no-access-log') args.accessLog = false;
+    else if (arg === '--access-log-file') args.accessLogFile = argv[++i];
+    else if (arg.startsWith('--access-log-file=')) args.accessLogFile = arg.slice('--access-log-file='.length);
   }
   if (!Number.isInteger(args.port) || args.port < 0 || args.port > 65535) throw new Error('--port 需要是 0~65535 的整数');
   return args;
+}
+
+// 日志里的 URL 里去掉换行等控制字符，避免伪造日志行
+const sanitizeLogText = (text) => String(text).replace(/[\r\n\t\u0000-\u001f\u007f]/g, ' ');
+
+/** 由请求得到客户端 IP；来自本机反向代理（nginx）的请求才采用 X-Forwarded-For。 */
+function clientIp(req) {
+  const raw = req.socket?.remoteAddress ?? '';
+  const ip = raw.startsWith('::ffff:') ? raw.slice(7) : raw;
+  if (ip === '127.0.0.1' || ip === '::1') {
+    const forwarded = req.headers?.['x-forwarded-for'];
+    if (typeof forwarded === 'string' && forwarded.trim()) return forwarded.split(',')[0].trim();
+  }
+  return ip || '-';
+}
+
+/** 创建访问日志函数：每行记录时间、IP、方法、URL、状态码与耗时。 */
+function createAccessLogger({ accessLog, accessLogFile, logger }) {
+  if (!accessLog) return null;
+  return (line) => {
+    if (accessLogFile) {
+      try {
+        appendFileSync(accessLogFile, `${line}\n`, 'utf8');
+      } catch (err) {
+        logger(`写入访问日志失败 ${accessLogFile}: ${err.message}`);
+      }
+    } else {
+      logger(line);
+    }
+  };
 }
 
 /** 读取逗号分隔的正整数列表参数，去重并限制数量。 */
@@ -71,6 +108,43 @@ function intParam(raw, name) {
 function sendJson(res, status, body) {
   res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
   res.end(JSON.stringify(body));
+}
+
+const MAX_JSON_BODY_BYTES = 1024 * 1024;
+
+/** 读取 JSON 请求体，超过大小上限返回 413，解析失败返回 400。 */
+function readJsonBody(req, maxBytes = MAX_JSON_BODY_BYTES) {
+  return new Promise((resolvePromise, reject) => {
+    const chunks = [];
+    let size = 0;
+    let settled = false;
+    const fail = (err) => {
+      if (settled) return;
+      settled = true;
+      reject(err);
+    };
+    req.on('data', (chunk) => {
+      if (settled) return;
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      size += buf.length;
+      if (size > maxBytes) {
+        fail(new HttpError(413, `请求体不能超过 ${maxBytes} 字节`));
+        return;
+      }
+      chunks.push(buf);
+    });
+    req.on('end', () => {
+      if (settled) return;
+      settled = true;
+      try {
+        const text = Buffer.concat(chunks).toString('utf8').trim();
+        resolvePromise(text ? JSON.parse(text) : null);
+      } catch {
+        reject(new HttpError(400, '请求体不是有效的 JSON'));
+      }
+    });
+    req.on('error', (err) => fail(err));
+  });
 }
 
 function serveStatic(res, pathname) {
@@ -119,9 +193,11 @@ function listen(server, host, port) {
  * @param {object[]} [args.hubs] 贸易枢纽列表
  * @param {Function} [args.runImport] 执行 SDE 更新的函数（测试时可替换）
  * @param {Function} [args.logger] 日志函数
+ * @param {Function} [args.accessLog] 访问日志函数，每个请求结束时调用一次；不传则不记录
+ * @param {WorkspaceStore|null} [args.workspace] 服务端工作区存储；不传则相关接口返回 503
  * @returns {(req:import('node:http').IncomingMessage, res:import('node:http').ServerResponse) => Promise<void>}
  */
-export function createHandler({ sde, market, hot = null, hubs = HUBS, runImport = importSde, logger = () => {} }) {
+export function createHandler({ sde, market, hot = null, hubs = HUBS, runImport = importSde, logger = () => {}, accessLog = null, workspace = null }) {
   const sdeJob = { state: 'idle', message: '' };
   const hubById = new Map(hubs.map((h) => [h.id, h]));
   for (const hub of hubs) hub.systemId = sde.systems.find((s) => s[1] === hub.systemName)?.[0] ?? null;
@@ -185,7 +261,38 @@ export function createHandler({ sde, market, hot = null, hubs = HUBS, runImport 
       sendJson(res, 200, { systemId, ...(await market.indicesFor(systemId, { refresh: url.searchParams.get('refresh') === '1' })) });
     } else if (routeKey === 'GET /api/hot-products') {
       if (!hot) throw new HttpError(503, '热门成品服务未启用');
-      sendJson(res, 200, await hot.ranking({ refresh: url.searchParams.get('refresh') === '1' }));
+      const data = hot.getCached();
+      sendJson(res, 200, { available: !!data, data, sync: hot.status() });
+    } else if (routeKey === 'GET /api/hot-products/status') {
+      if (!hot) throw new HttpError(503, '热门成品服务未启用');
+      sendJson(res, 200, { sync: hot.status() });
+    } else if (routeKey === 'POST /api/hot-products/sync') {
+      if (!hot) throw new HttpError(503, '热门成品服务未启用');
+      const { started, sync } = hot.startSync();
+      if (!started) {
+        sendJson(res, 409, { error: '热门成品正在同步中，请稍候', sync });
+        return;
+      }
+      sendJson(res, 202, { started: true, sync });
+    } else if (routeKey === 'GET /api/workspace') {
+      if (!workspace) throw new HttpError(503, '工作区存储未启用');
+      sendJson(res, 200, workspace.read());
+    } else if (routeKey === 'PUT /api/workspace') {
+      if (!workspace) throw new HttpError(503, '工作区存储未启用');
+      const body = await readJsonBody(req);
+      if (!body || typeof body !== 'object' || Array.isArray(body)) throw new HttpError(400, '请求体必须是对象');
+      if (!Number.isInteger(body.baseRev) || body.baseRev < 0) throw new HttpError(400, 'baseRev 必须是非负整数');
+      try {
+        const saved = workspace.save({ baseRev: body.baseRev, state: body.state ?? null, plans: body.plans ?? null });
+        sendJson(res, 200, { rev: saved.rev, updatedAt: saved.updatedAt });
+      } catch (err) {
+        if (err instanceof WorkspaceConflictError) {
+          sendJson(res, 409, { error: err.message, workspace: err.current });
+          return;
+        }
+        if (err instanceof WorkspaceValidationError) throw new HttpError(400, err.message);
+        throw err;
+      }
     } else if (routeKey === 'GET /api/sde/status') {
       sendJson(res, 200, { ...sdeJob, current: sde.meta.release, importedAt: sde.meta.importedAt });
     } else if (routeKey === 'POST /api/sde/update') {
@@ -208,6 +315,21 @@ export function createHandler({ sde, market, hot = null, hubs = HUBS, runImport 
   /** 处理一个请求：把抛出的错误转成对应的响应。 */
   return async function handle(req, res) {
     const started = Date.now();
+    if (accessLog && typeof res.once === 'function') {
+      let logged = false;
+      const logAccess = (note = '') => {
+        if (logged) return;
+        logged = true;
+        const url = sanitizeLogText(req.url).slice(0, 200);
+        const line = `[access] ${new Date().toISOString()} ${clientIp(req)} ${req.method} ${url} ${res.statusCode} ${Date.now() - started}ms${note ? ` ${note}` : ''}`;
+        accessLog(line);
+      };
+      res.once('finish', () => logAccess());
+      // 客户端提前断开时 finish 不会触发，用 close 补记一笔
+      res.once('close', () => {
+        if (!res.writableEnded) logAccess('aborted');
+      });
+    }
     try {
       await route(req, res);
     } catch (err) {
@@ -232,7 +354,10 @@ async function main() {
   log(`SDE ${sde.meta.release} 已加载：${sde.meta.counts.blueprints} 张蓝图，${sde.meta.counts.pi} 个行星配方，${sde.meta.counts.reprocess} 种可提炼原料`);
 
   const hot = new HotProductsService({ sde, cacheDir: join(DATA_DIR, 'cache') });
-  const handle = createHandler({ sde, market, hot, logger: log });
+  const workspace = new WorkspaceStore({ file: join(DATA_DIR, 'workspace.json') });
+  const accessLog = createAccessLogger({ accessLog: args.accessLog, accessLogFile: args.accessLogFile, logger: log });
+  if (args.accessLog) log(`访问日志：${args.accessLogFile ? `写入 ${args.accessLogFile}` : '输出到当前终端'}`);
+  const handle = createHandler({ sde, market, hot, logger: log, accessLog, workspace });
   const server = createServer((req, res) => void handle(req, res));
 
   const port = await listen(server, args.host, args.port);

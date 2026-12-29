@@ -8,7 +8,9 @@
  *  - Jita 4-4 站内当前买单量来自 ESI 挂单接口，只统计空间站 60003760 的买单，
  *    并剔除价格异常的挂单（相对买单价格中位数低于 0.8 倍或高于 1.25 倍，例如 0.01 ISK 钓鱼单）。
  *  - 站内卖一价与卖单量来自 fuzzwork 聚合接口，仅作参考展示，不参与筛选或排序。
- *  - 结果缓存到次日（UTC 零点后 30 分钟），只在首次打开或用户点「刷新榜单」时重新拉取。
+ *  - 结果缓存到 data/cache/hot-products.json；页面只读取已缓存的数据，不会自动触发拉取，
+ *    由用户点击「同步数据」调用 POST /api/hot-products/sync 在后台手动同步；
+ *    同一时间只允许一个同步任务运行。
  */
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -86,12 +88,6 @@ export function filterAbnormalOrders(orders, { lowRatio = BUY_LOW_RATIO, highRat
   return { volume, orderCount };
 }
 
-/** 缓存过期时间：下一个 UTC 零点后 30 分钟。 */
-export function nextUtcMidnight(nowMs) {
-  const d = new Date(nowMs);
-  return Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate() + 1) + 30 * 60_000;
-}
-
 /** 拉取某个物品在 The Forge 的市场历史日线；没有历史（404）时返回空数组。 */
 export async function fetchHistory(typeId) {
   const res = await get(`${ESI_BASE}/${REGION_ID}/history/?type_id=${typeId}`, { timeout: 30_000, retries: 3 });
@@ -145,6 +141,7 @@ export class HotProductsService {
     this.concurrency = concurrency;
     this.cached = null;
     this.inflight = null;
+    this.syncJob = { state: 'idle', message: '', startedAt: null, finishedAt: null };
   }
 
   cachePath() {
@@ -152,52 +149,82 @@ export class HotProductsService {
   }
 
   loadCache() {
+    if (this.cached) return this.cached;
     const file = this.cachePath();
     if (!existsSync(file)) return null;
     try {
       const cached = JSON.parse(readFileSync(file, 'utf8'));
       if (cached?.version !== CACHE_VERSION || !cached?.data?.items) return null;
-      this.cached ??= { version: CACHE_VERSION, expiresAt: Number(cached.expiresAt) || 0, data: cached.data, stale: false };
+      this.cached = cached.data;
     } catch {
-      /* 缓存损坏就当没有 */
+      return null;
     }
     return this.cached;
   }
 
-  writeCache(entry) {
+  writeCache(data) {
     if (!existsSync(this.cacheDir)) mkdirSync(this.cacheDir, { recursive: true });
     const file = this.cachePath();
     const tmp = `${file}.tmp`;
-    writeFileSync(tmp, JSON.stringify(entry), 'utf8');
+    writeFileSync(tmp, JSON.stringify({ version: CACHE_VERSION, data }), 'utf8');
     renameSync(tmp, file);
   }
 
-  /** 正在生成、缓存里的榜单数据。 */
-  async ranking({ refresh = false } = {}) {
-    const now = this.now();
-    this.loadCache();
-    if (this.cached?.data && !refresh && this.cached.expiresAt > now) return { ...this.cached.data, stale: false };
-    if (this.inflight) return this.inflight;
-    this.inflight = (async () => {
-      try {
-        const data = await this.build();
-        this.cached = { version: CACHE_VERSION, expiresAt: nextUtcMidnight(this.now()), data, stale: false };
-        try {
-          this.writeCache(this.cached);
-        } catch {
-          /* 缓存写不进去不影响本次返回 */
-        }
-        return { ...data, stale: false };
-      } catch (err) {
-        if (this.cached?.data) {
-          this.cached = { ...this.cached, stale: true };
-          return { ...this.cached.data, stale: true };
-        }
-        throw err;
-      }
-    })();
+  /** 已缓存的热门榜单数据；从未同步过或缓存损坏时返回 null（不会自动去上游拉取）。 */
+  getCached() {
+    return this.loadCache();
+  }
+
+  /** 同步任务状态；cachedAt 为当前缓存数据的生成时间。 */
+  status() {
+    const data = this.loadCache();
+    return {
+      ...this.syncJob,
+      cacheAvailable: !!data,
+      cachedAt: data?.generatedAt ?? null,
+    };
+  }
+
+  /**
+   * 触发一次后台同步。已有同步任务在运行时不会重复启动（started 为 false）。
+   * @returns {{started:boolean, sync:object}}
+   */
+  startSync() {
+    if (this.syncJob.state === 'running') return { started: false, sync: this.status() };
+    this.syncJob = { state: 'running', message: '正在同步热门成品数据…', startedAt: new Date(this.now()).toISOString(), finishedAt: null };
+    this.inflight = this.performSync();
+    return { started: true, sync: this.status() };
+  }
+
+  /** 等待当前后台同步任务结束（测试用）。 */
+  async waitForSync() {
+    if (this.inflight) await this.inflight;
+  }
+
+  async performSync() {
     try {
-      return await this.inflight;
+      const data = await this.build();
+      this.cached = data;
+      try {
+        this.writeCache(data);
+      } catch {
+        /* 缓存写不进去不影响本次同步结果，内存里仍有数据 */
+      }
+      this.syncJob = {
+        ...this.syncJob,
+        state: 'done',
+        message: `已同步 ${data.items.length} 种物品`,
+        finishedAt: new Date(this.now()).toISOString(),
+      };
+      return data;
+    } catch (err) {
+      this.syncJob = {
+        ...this.syncJob,
+        state: 'error',
+        message: `同步失败：${err.message}`,
+        finishedAt: new Date(this.now()).toISOString(),
+      };
+      return null;
     } finally {
       this.inflight = null;
     }

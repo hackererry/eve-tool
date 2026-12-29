@@ -1,10 +1,15 @@
 import assert from 'node:assert/strict';
-import { existsSync } from 'node:fs';
+import { EventEmitter } from 'node:events';
+import { existsSync, mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { Readable } from 'node:stream';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 import { HUBS } from '../src/prices.mjs';
 import { Sde } from '../src/sde.mjs';
 import { createHandler } from '../src/server.mjs';
+import { WorkspaceStore } from '../src/workspace.mjs';
 
 // 直接调用请求处理函数（不开端口、不联网），验证路由、参数校验、静态文件与错误响应。
 const DATA_DIR = fileURLToPath(new URL('../data/sde/', import.meta.url));
@@ -225,39 +230,171 @@ test('上游出错时返回 502 并记录日志，非法参数返回 400', { ski
   assert.match(logs[0], /请求处理出错 GET \/api\/prices/);
 });
 
-test('热门成品接口：返回榜单、透传 refresh，未启用时 503，上游出错 502', { skip: skipReason }, async () => {
-  const calls = [];
+test('访问日志：请求结束时记录时间、客户端 IP、方法、URL、状态码与耗时', { skip: skipReason }, async () => {
+  const lines = [];
+  const market = fakeMarket(() => ({ manufacturing: 0.1, reaction: 0.01, invention: 0.02, copying: 0.03 }));
+  const handle = createHandler({ sde, market, logger: () => {}, accessLog: (line) => lines.push(line) });
+
+  async function send(method, url, remoteAddress = '127.0.0.1') {
+    const res = new EventEmitter();
+    Object.assign(res, mockResponse());
+    res.end = function (text = '') {
+      mockResponse().end.call(this, text);
+      this.writableEnded = true;
+      this.emit('finish');
+    };
+    await handle({ method, url, headers: {}, socket: { remoteAddress } }, res);
+    return res;
+  }
+
+  await send('GET', '/api/meta');
+  assert.equal(lines.length, 1);
+  assert.match(lines[0], /^\[access\] \d{4}-\d{2}-\d{2}T[\d:.]+Z 127\.0\.0\.1 GET \/api\/meta 200 \d+ms$/);
+
+  await send('GET', '/api/product', '::ffff:192.168.1.5');
+  assert.match(lines[1], / 192\.168\.1\.5 GET \/api\/product 400 \d+ms$/);
+
+  // URL 中的换行会被替换，避免伪造日志行
+  await send('GET', '/api/search?q=a\nb');
+  assert.ok(!lines[2].includes('\n'), '日志行内不能包含换行');
+
+  // 客户端提前断开（未 finish）时用 close 补记
+  const res = new EventEmitter();
+  Object.assign(res, mockResponse());
+  res.writableEnded = false;
+  const pending = handle({ method: 'GET', url: '/api/meta', headers: {}, socket: { remoteAddress: '10.0.0.2' } }, res);
+  res.emit('close');
+  await pending;
+  assert.match(lines[3], /^\[access\] .* 10\.0\.0\.2 GET \/api\/meta 200 \d+ms aborted$/);
+});
+
+test('工作区接口：读取、保存、版本冲突、请求体校验与未启用时 503', { skip: skipReason }, async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'eve-workspace-api-'));
+  try {
+    const store = new WorkspaceStore({ file: join(dir, 'workspace.json') });
+    const market = fakeMarket(() => ({ manufacturing: 0.1, reaction: 0.01, invention: 0.02, copying: 0.03 }));
+    const handle = createHandler({ sde, market, workspace: store, logger: () => {} });
+
+    async function send(method, url, rawBody) {
+      const req = Readable.from(rawBody === undefined ? [] : [Buffer.from(rawBody)]);
+      req.method = method;
+      req.url = url;
+      req.headers = {};
+      req.socket = { remoteAddress: '127.0.0.1' };
+      const res = mockResponse();
+      await handle(req, res);
+      const isJson = (res.headers['Content-Type'] ?? '').includes('json');
+      return { status: res.statusCode, text: res.body, json: isJson ? JSON.parse(res.body) : undefined };
+    }
+
+    const empty = await send('GET', '/api/workspace');
+    assert.equal(empty.status, 200);
+    assert.deepEqual(empty.json, { version: 1, rev: 0, updatedAt: null, state: null, plans: null });
+
+    const state = { settings: { mode: 'make' }, hubId: 'jita', products: [{ id: 2456, qty: 2 }], decisions: {}, system: null, characters: [] };
+    const plans = { version: 1, activeId: 'p1', plans: [{ id: 'p1', name: '方案 A', updatedAt: 1, data: { products: [{ id: 2456, qty: 2 }] } }] };
+    const put = await send('PUT', '/api/workspace', JSON.stringify({ baseRev: 0, state, plans }));
+    assert.equal(put.status, 200);
+    assert.equal(put.json.rev, 1);
+    assert.ok(put.json.updatedAt);
+
+    const loaded = await send('GET', '/api/workspace');
+    assert.equal(loaded.json.rev, 1);
+    assert.deepEqual(loaded.json.state, state);
+    assert.deepEqual(loaded.json.plans, plans);
+
+    const conflict = await send('PUT', '/api/workspace', JSON.stringify({ baseRev: 0, state, plans }));
+    assert.equal(conflict.status, 409);
+    assert.equal(conflict.json.workspace.rev, 1);
+    assert.equal(conflict.json.workspace.plans.activeId, 'p1');
+
+    assert.equal((await send('PUT', '/api/workspace', '{bad json')).status, 400);
+    assert.equal((await send('PUT', '/api/workspace', '[]')).status, 400);
+    assert.equal((await send('PUT', '/api/workspace', JSON.stringify({ state, plans }))).status, 400, '缺少 baseRev');
+    assert.equal((await send('PUT', '/api/workspace', JSON.stringify({ baseRev: 1, state: 'bad', plans: null }))).status, 400);
+    assert.equal((await send('PUT', '/api/workspace', JSON.stringify({ baseRev: 1, state: 'x'.repeat(1024 * 1024 + 10), plans: null }))).status, 413);
+
+    const disabled = createHandler({ sde, market, logger: () => {} });
+    const req = Readable.from([]);
+    req.method = 'GET';
+    req.url = '/api/workspace';
+    req.headers = {};
+    req.socket = { remoteAddress: '127.0.0.1' };
+    const res = mockResponse();
+    await disabled(req, res);
+    assert.equal(res.statusCode, 503);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('热门成品接口：只返回已缓存数据，手动触发后台同步且不允许多个任务同时运行', { skip: skipReason }, async () => {
   const ranking = {
     regionId: 10000002,
     regionName: 'The Forge',
     stationId: 60003760,
     station: 'Jita 4-4',
     generatedAt: '2026-12-28T10:00:00.000Z',
-    stale: false,
     scanned: 2,
     queried: 1,
     failed: 0,
     items: [{ id: 2456, zh: '地精灵 II', en: 'Hobgoblin II', avg7: 10, avg30: 8 }],
   };
+  const calls = { getCached: 0, sync: 0, status: 0 };
+  let cached = null;
+  let syncJob = { state: 'idle', message: '', startedAt: null, finishedAt: null };
   const hot = {
-    async ranking(options) {
-      calls.push(options.refresh);
-      return ranking;
+    getCached() {
+      calls.getCached++;
+      return cached;
+    },
+    status() {
+      calls.status++;
+      return { ...syncJob, cacheAvailable: !!cached, cachedAt: cached?.generatedAt ?? null };
+    },
+    startSync() {
+      calls.sync++;
+      if (syncJob.state === 'running') return { started: false, sync: this.status() };
+      syncJob = { state: 'running', message: '正在同步热门成品数据…', startedAt: '2026-12-28T10:01:00.000Z', finishedAt: null };
+      return { started: true, sync: this.status() };
     },
   };
   const market = fakeMarket(() => ({ manufacturing: 0.1, reaction: 0.01, invention: 0.02, copying: 0.03 }));
   const handle = createHandler({ sde, market, hot });
-  const res = await request(handle, 'GET', '/api/hot-products');
-  assert.equal(res.status, 200);
-  assert.deepEqual(res.json, ranking);
-  await request(handle, 'GET', '/api/hot-products?refresh=1');
-  assert.deepEqual(calls, [false, true]);
 
-  const failing = createHandler({ sde, market, hot: { async ranking() { throw new Error('上游不可用'); } }, logger: () => {} });
-  const failed = await request(failing, 'GET', '/api/hot-products');
-  assert.equal(failed.status, 502);
-  assert.equal(failed.json.error, '上游不可用');
+  // 没有缓存时只读接口返回空数据，不触发同步
+  const empty = await request(handle, 'GET', '/api/hot-products');
+  assert.equal(empty.status, 200);
+  assert.equal(empty.json.available, false);
+  assert.equal(empty.json.data, null);
+  assert.equal(empty.json.sync.state, 'idle');
+  assert.equal((await request(handle, 'GET', '/api/hot-products?refresh=1')).json.available, false);
+  assert.equal(calls.sync, 0, 'GET 不应该触发同步');
+
+  // 手动触发后台同步，运行中重复触发返回 409
+  const started = await request(handle, 'POST', '/api/hot-products/sync');
+  assert.equal(started.status, 202);
+  assert.equal(started.json.started, true);
+  assert.equal(started.json.sync.state, 'running');
+  const dup = await request(handle, 'POST', '/api/hot-products/sync');
+  assert.equal(dup.status, 409);
+  assert.equal(dup.json.sync.state, 'running');
+  const statusRes = await request(handle, 'GET', '/api/hot-products/status');
+  assert.equal(statusRes.status, 200);
+  assert.equal(statusRes.json.sync.state, 'running');
+
+  // 同步完成后读取到缓存数据
+  cached = ranking;
+  syncJob = { state: 'done', message: '已同步 1 种物品', startedAt: '2026-12-28T10:01:00.000Z', finishedAt: '2026-12-28T10:02:00.000Z' };
+  const loaded = await request(handle, 'GET', '/api/hot-products');
+  assert.equal(loaded.status, 200);
+  assert.equal(loaded.json.available, true);
+  assert.deepEqual(loaded.json.data, ranking);
+  assert.equal(loaded.json.sync.state, 'done');
+  assert.equal(loaded.json.sync.cachedAt, ranking.generatedAt);
 
   const { handle: noHot } = setup();
   assert.equal((await request(noHot, 'GET', '/api/hot-products')).status, 503);
+  assert.equal((await request(noHot, 'GET', '/api/hot-products/status')).status, 503);
+  assert.equal((await request(noHot, 'POST', '/api/hot-products/sync')).status, 503);
 });

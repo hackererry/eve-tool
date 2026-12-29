@@ -38,11 +38,18 @@ export function renderHotPanel(container, state, actions) {
   }
   container.hidden = false;
   const data = hot.data;
+  const syncing = hot.sync?.state === 'running';
 
-  const refreshButton = h(
+  const syncButton = h(
     'button',
-    { type: 'button', class: 'btn btn-sm', disabled: hot.loading, onclick: () => actions.refresh() },
-    hot.loading ? '正在获取…' : data ? '刷新榜单' : '获取榜单',
+    {
+      type: 'button',
+      class: 'btn btn-sm',
+      disabled: syncing,
+      title: syncing ? '后台正在同步，同一时间只允许一个同步任务' : '在后台重新拉取全部可制造物品的历史成交与 Jita 4-4 买单数据',
+      onclick: () => actions.sync(),
+    },
+    syncing ? '同步中…' : '同步数据',
   );
   const closeButton = h('button', { type: 'button', class: 'btn btn-sm', onclick: () => actions.close() }, '关闭');
 
@@ -56,10 +63,10 @@ export function renderHotPanel(container, state, actions) {
       h(
         'p',
         { class: 'hint' },
-        '按 The Forge 星域（≈ Jita）近 7 / 30 天平均日成交量排序；卖一价与卖单量为 Jita 4-4 当前值，买单量已剔除价格异常（偏离买单价格中位数超过 −20% / +25%）的挂单。',
+        '按 The Forge 星域（≈ Jita）近 7 / 30 天平均日成交量排序；卖一价与卖单量为 Jita 4-4 当前值，买单量已剔除价格异常（偏离买单价格中位数超过 −20% / +25%）的挂单。本面板只展示服务端已拉取的数据，需要更新时点击「同步数据」。',
       ),
     ),
-    h('div', { class: 'hot-head-actions' }, refreshButton, closeButton),
+    h('div', { class: 'hot-head-actions' }, syncButton, closeButton),
   );
 
   let meta = null;
@@ -68,10 +75,20 @@ export function renderHotPanel(container, state, actions) {
     meta = h(
       'p',
       { class: 'hot-meta' },
-      `生成于 ${generated} · 全部 ${fmtInt(data.scanned)} 种可制造物品都查询了成交历史`,
+      `拉取时间：${generated} · 共 ${fmtInt(data.scanned)} 种可制造物品`,
       data.failed ? ` · ${fmtInt(data.failed)} 种历史获取失败` : '',
       data.stale ? ' · 接口暂时不可用，显示的是上次缓存的榜单' : '',
     );
+  }
+  let syncNote = null;
+  if (syncing) {
+    const started = hot.sync.startedAt ? new Date(hot.sync.startedAt).toLocaleString('zh-CN', { hour12: false }) : '';
+    syncNote = h('p', { class: 'hot-meta' }, started ? `后台正在同步（开始于 ${started}）…` : '后台正在同步…');
+  } else if (hot.sync?.state === 'error') {
+    syncNote = h('p', { class: 'hot-meta hot-error' }, hot.sync.message || '最近一次同步失败');
+  } else if (hot.sync?.state === 'done' && hot.sync.finishedAt) {
+    const finished = new Date(hot.sync.finishedAt).toLocaleString('zh-CN', { hour12: false });
+    syncNote = h('p', { class: 'hot-meta' }, `最近一次同步：${finished}（${hot.sync.message}）`);
   }
 
   const pill = (active, label, onclick) =>
@@ -116,16 +133,18 @@ export function renderHotPanel(container, state, actions) {
 
   let body;
   if (hot.loading && !data) {
-    body = h('div', { class: 'hot-state' }, '正在获取全部可制造物品的历史成交与 Jita 4-4 买单数据……首次约需 8 分钟（之后使用本地缓存，每天更新一次）。');
+    body = h('div', { class: 'hot-state' }, '正在读取已拉取的热门成品数据…');
   } else if (hot.error && !data) {
     body = h(
       'div',
       { class: 'hot-state is-error' },
-      `获取失败：${hot.error}`,
-      h('button', { type: 'button', class: 'btn btn-sm', onclick: () => actions.refresh() }, '重试'),
+      `读取失败：${hot.error}`,
+      h('button', { type: 'button', class: 'btn btn-sm', onclick: () => actions.reload() }, '重试'),
     );
+  } else if (!data && syncing) {
+    body = h('div', { class: 'hot-state' }, '还没有已拉取的数据，后台正在同步全部可制造物品（首次约需 8 分钟），完成后这里会自动刷新。');
   } else if (!data) {
-    body = h('div', { class: 'hot-state' }, '正在获取热销数据…');
+    body = h('div', { class: 'hot-state' }, '还没有拉取过热门成品数据。点击右上角「同步数据」让后台拉取（首次约需 8 分钟）。');
   } else {
     const sortKey = hot.sort === 'avg30' ? 'avg30' : 'avg7';
     const otherKey = sortKey === 'avg7' ? 'avg30' : 'avg7';
@@ -182,7 +201,8 @@ export function renderHotPanel(container, state, actions) {
     { class: 'hot-dialog', role: 'dialog', 'aria-modal': 'true', 'aria-label': 'Jita 热门成品', onclick: (event) => event.stopPropagation() },
     head,
     meta,
-    hot.error && data ? h('p', { class: 'hot-meta hot-error' }, `刷新失败：${hot.error}（显示的是上次缓存）`) : null,
+    syncNote,
+    hot.error && data ? h('p', { class: 'hot-meta hot-error' }, `读取失败：${hot.error}`) : null,
     controls,
     body,
   );

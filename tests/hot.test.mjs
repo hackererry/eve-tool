@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { CACHE_VERSION, HotProductsService, dailyAverages, filterAbnormalOrders, nextUtcMidnight } from '../src/hot.mjs';
+import { CACHE_VERSION, HotProductsService, dailyAverages, filterAbnormalOrders } from '../src/hot.mjs';
 
 const DAY = 86_400_000;
 const TODAY_MS = Date.parse('2026-12-28T10:00:00Z');
@@ -64,6 +64,14 @@ function setup({ items, rows = () => historyRows(10), aggregates, buys = () => (
   return { dir, service, calls, cleanup };
 }
 
+/** 触发一次后台同步并等待完成，返回缓存里的榜单数据。 */
+async function syncAndGet(service) {
+  const { started } = service.startSync();
+  assert.equal(started, true);
+  await service.waitForSync();
+  return service.getCached();
+}
+
 test('dailyAverages：排除今天，缺日按窗口天数平均，均价按成交量加权', () => {
   const rows = [
     { date: '2026-12-28', volume: 9999, average: 1 }, // 今天，不计
@@ -105,9 +113,27 @@ test('filterAbnormalOrders：剔除 0.01 等价格异常的买单，保留正常
   assert.deepEqual(filterAbnormalOrders([{ price: '3.5', volume_remain: '20' }, { price: '3.0', volume_remain: '20' }]), { volume: 40, orderCount: 2 });
 });
 
-test('nextUtcMidnight：下一个 UTC 零点后 30 分钟', () => {
-  assert.equal(nextUtcMidnight(Date.parse('2026-12-28T10:00:00Z')), Date.parse('2026-12-29T00:30:00Z'));
-  assert.equal(nextUtcMidnight(Date.parse('2026-12-28T23:59:59Z')), Date.parse('2026-12-29T00:30:00Z'));
+test('没有缓存时只读接口不请求上游，返回 null；状态为 idle', () => {
+  const items = [{ id: 1, en: 'A', zh: '甲' }];
+  const { service, calls, cleanup } = setup({
+    items,
+    aggregates: async () => {
+      throw new Error('不应自动请求上游');
+    },
+    rows: () => {
+      throw new Error('不应自动请求上游');
+    },
+  });
+  try {
+    assert.equal(service.getCached(), null);
+    const status = service.status();
+    assert.equal(status.state, 'idle');
+    assert.equal(status.cacheAvailable, false);
+    assert.equal(status.cachedAt, null);
+    assert.equal(calls.aggregates, 0);
+  } finally {
+    cleanup();
+  }
 });
 
 test('榜单严格按历史日均成交量排序，不按挂单量；全部候选都查历史', async () => {
@@ -127,8 +153,8 @@ test('榜单严格按历史日均成交量排序，不按挂单量；全部候�
     buys: () => ({ volume: 123, orderCount: 7 }),
   });
   try {
-    const result = await service.ranking();
-    assert.equal(result.stale, false);
+    const result = await syncAndGet(service);
+    assert.equal(result.stale, undefined);
     assert.equal(result.scanned, 4); // 不可交易的 id=4 没参与
     assert.equal(result.queried, 4);
     assert.deepEqual(calls.history.sort(), [1, 2, 3, 5]); // 全部候选都查了历史，没有按挂单量截取
@@ -143,6 +169,10 @@ test('榜单严格按历史日均成交量排序，不按挂单量；全部候�
     assert.equal(ship.buyCount, 7);
     assert.deepEqual(ship.category, { id: 6, en: 'Ship', zh: '舰船' });
     assert.equal(ship.tech, 1);
+    const status = service.status();
+    assert.equal(status.state, 'done');
+    assert.equal(status.cacheAvailable, true);
+    assert.equal(status.cachedAt, new Date(TODAY_MS).toISOString());
   } finally {
     cleanup();
   }
@@ -164,7 +194,7 @@ test('Fuzzwork 挂单数据失败不影响榜单；单个买单取不到时按 0
     },
   });
   try {
-    const result = await service.ranking();
+    const result = await syncAndGet(service);
     assert.equal(result.items.length, 2);
     const a = result.items.find((x) => x.id === 1);
     const b = result.items.find((x) => x.id === 2);
@@ -179,18 +209,23 @@ test('Fuzzwork 挂单数据失败不影响榜单；单个买单取不到时按 0
   }
 });
 
-test('缓存：到期前不再请求，refresh 强制重拉，新实例能读缓存文件，版本不符的旧缓存被忽略', async () => {
+test('缓存：只读接口不触发上游，手动同步才重拉，新实例能读缓存，版本不符的旧缓存被忽略', async () => {
   const items = [{ id: 1, en: 'A', zh: '甲' }];
   const { dir, service, calls, cleanup } = setup({ items, now: TODAY_MS });
   try {
-    await service.ranking();
+    const data = await syncAndGet(service);
     assert.equal(calls.aggregates, 1);
-    await service.ranking();
-    assert.equal(calls.aggregates, 1, '缓存有效时不应再次请求上游');
+    assert.equal(data.items[0].id, 1);
 
-    await service.ranking({ refresh: true });
-    assert.equal(calls.aggregates, 2, 'refresh=true 应重新拉取');
+    // 只读缓存不会再请求上游，即便时间已经过去很久
+    assert.equal(service.getCached().items[0].id, 1);
+    assert.equal(calls.aggregates, 1, '读取缓存不应再次请求上游');
 
+    // 手动同步会重新拉取
+    await syncAndGet(service);
+    assert.equal(calls.aggregates, 2, '再次同步应重新拉取上游');
+
+    // 新实例直接读取磁盘缓存，不请求上游
     const second = new HotProductsService({
       sde: fakeSde(items),
       cacheDir: dir,
@@ -205,12 +240,30 @@ test('缓存：到期前不再请求，refresh 强制重拉，新实例能读缓
         throw new Error('不应请求上游');
       },
     });
-    const cached = await second.ranking();
+    const cached = second.getCached();
     assert.equal(cached.items[0].id, 1);
-    assert.equal(cached.stale, false);
+    assert.equal(second.status().state, 'idle');
+    assert.equal(second.status().cachedAt, cached.generatedAt);
 
-    // 旧版本缓存的榜单（例如缺少舰船的旧结果）忽略并重建
-    writeFileSync(join(dir, 'hot-products.json'), JSON.stringify({ version: CACHE_VERSION - 1, expiresAt: TODAY_MS + DAY, data: { items: [{ id: 999 }] } }), 'utf8');
+    // 第二天打开页面也不会自动重建，仍展示已拉取的数据
+    const later = new HotProductsService({
+      sde: fakeSde(items),
+      cacheDir: dir,
+      now: () => Date.parse('2026-12-29T00:31:00Z'),
+      fetchAggregates: async () => {
+        throw new Error('不应请求上游');
+      },
+      fetchHistory: async () => {
+        throw new Error('不应请求上游');
+      },
+      fetchBuyOrders: async () => {
+        throw new Error('不应请求上游');
+      },
+    });
+    assert.equal(later.getCached().generatedAt, new Date(TODAY_MS).toISOString());
+
+    // 旧版本缓存的榜单（版本号不符）忽略，读取为空，需要手动同步才重建
+    writeFileSync(join(dir, 'hot-products.json'), JSON.stringify({ version: CACHE_VERSION - 1, data: { items: [{ id: 999 }] } }), 'utf8');
     const rebuilt = new HotProductsService({
       sde: fakeSde(items),
       cacheDir: dir,
@@ -219,26 +272,15 @@ test('缓存：到期前不再请求，refresh 强制重拉，新实例能读缓
       fetchHistory: async () => historyRows(10),
       fetchBuyOrders: async () => ({ volume: 0, orderCount: 0 }),
     });
-    const fresh = await rebuilt.ranking();
+    assert.equal(rebuilt.getCached(), null);
+    const fresh = await syncAndGet(rebuilt);
     assert.deepEqual(fresh.items.map((x) => x.id), [1]);
-
-    // 过了当天有效期（次日零点后 30 分钟之后）会重新拉取
-    const expired = new HotProductsService({
-      sde: fakeSde(items),
-      cacheDir: dir,
-      now: () => Date.parse('2026-12-29T00:31:00Z'),
-      fetchAggregates: async (hub, ids) => new Map(ids.map((id) => [id, { row: aggregateRow() }])),
-      fetchHistory: async () => historyRows(10),
-      fetchBuyOrders: async () => ({ volume: 0, orderCount: 0 }),
-    });
-    const after = await expired.ranking();
-    assert.equal(after.generatedAt, new Date(Date.parse('2026-12-29T00:31:00Z')).toISOString());
   } finally {
     cleanup();
   }
 });
 
-test('上游失败：有旧缓存时返回旧缓存并标记 stale，没有缓存或缓存损坏时报错', async () => {
+test('后台同步失败时记录错误状态并保留旧缓存', async () => {
   const items = [{ id: 1, en: 'A', zh: '甲' }];
   let fail = false;
   const { service, cleanup } = setup({
@@ -249,48 +291,44 @@ test('上游失败：有旧缓存时返回旧缓存并标记 stale，没有缓�
     },
   });
   try {
-    const first = await service.ranking();
-    assert.equal(first.stale, false);
+    const first = await syncAndGet(service);
+    assert.equal(first.items[0].id, 1);
+    assert.equal(service.status().state, 'done');
+
     fail = true;
-    const stale = await service.ranking({ refresh: true });
-    assert.equal(stale.stale, true);
-    assert.equal(stale.items[0].id, 1);
+    service.startSync();
+    await service.waitForSync();
+    const status = service.status();
+    assert.equal(status.state, 'error');
+    assert.match(status.message, /同步失败：.*upstream down/);
+    assert.ok(status.finishedAt);
+    const old = service.getCached();
+    assert.equal(old.items[0].id, 1, '同步失败后仍保留上一次成功的数据');
+    assert.equal(old.generatedAt, first.generatedAt);
+
+    // 全部物品历史都失败且没有旧缓存时，同步失败、没有数据
+    const emptyDir = mkdtempSync(join(tmpdir(), 'eve-hot-test-'));
+    try {
+      const failing = new HotProductsService({
+        sde: fakeSde(items),
+        cacheDir: emptyDir,
+        now: () => TODAY_MS,
+        fetchAggregates: async () => new Map(),
+        fetchHistory: async () => {
+          throw new Error('upstream down');
+        },
+        fetchBuyOrders: async () => ({ volume: 0, orderCount: 0 }),
+      });
+      failing.startSync();
+      await failing.waitForSync();
+      assert.equal(failing.getCached(), null);
+      assert.equal(failing.status().state, 'error');
+      assert.match(failing.status().message, /ESI 市场历史全部获取失败/);
+    } finally {
+      rmSync(emptyDir, { recursive: true, force: true });
+    }
   } finally {
     cleanup();
-  }
-
-  const emptyDir = mkdtempSync(join(tmpdir(), 'eve-hot-test-'));
-  try {
-    const failing = new HotProductsService({
-      sde: fakeSde(items),
-      cacheDir: emptyDir,
-      now: () => TODAY_MS,
-      fetchAggregates: async () => new Map(),
-      fetchHistory: async () => {
-        throw new Error('upstream down');
-      },
-      fetchBuyOrders: async () => ({ volume: 0, orderCount: 0 }),
-    });
-    await assert.rejects(() => failing.ranking(), /ESI 市场历史全部获取失败/);
-  } finally {
-    rmSync(emptyDir, { recursive: true, force: true });
-  }
-
-  const corruptDir = mkdtempSync(join(tmpdir(), 'eve-hot-test-'));
-  try {
-    writeFileSync(join(corruptDir, 'hot-products.json'), '{broken', 'utf8');
-    const svc = new HotProductsService({
-      sde: fakeSde(items),
-      cacheDir: corruptDir,
-      now: () => TODAY_MS,
-      fetchAggregates: async (hub, ids) => new Map(ids.map((id) => [id, { row: aggregateRow() }])),
-      fetchHistory: async () => historyRows(10),
-      fetchBuyOrders: async () => ({ volume: 0, orderCount: 0 }),
-    });
-    const result = await svc.ranking();
-    assert.equal(result.items.length, 1);
-  } finally {
-    rmSync(corruptDir, { recursive: true, force: true });
   }
 });
 
@@ -312,7 +350,7 @@ test('部分历史请求失败时继续返回其余结果，全部失败才报�
       },
       fetchBuyOrders: async () => ({ volume: 0, orderCount: 0 }),
     });
-    const result = await partial.ranking();
+    const result = await syncAndGet(partial);
     assert.equal(result.failed, 1);
     assert.deepEqual(result.items.map((x) => x.id), [2]);
   } finally {
@@ -320,7 +358,28 @@ test('部分历史请求失败时继续返回其余结果，全部失败才报�
   }
 });
 
-test('并发调用合并为同一次上游请求', async () => {
+test('损坏的缓存文件视为没有缓存，手动同步后重建', async () => {
+  const items = [{ id: 1, en: 'A', zh: '甲' }];
+  const corruptDir = mkdtempSync(join(tmpdir(), 'eve-hot-test-'));
+  try {
+    writeFileSync(join(corruptDir, 'hot-products.json'), '{broken', 'utf8');
+    const svc = new HotProductsService({
+      sde: fakeSde(items),
+      cacheDir: corruptDir,
+      now: () => TODAY_MS,
+      fetchAggregates: async (hub, ids) => new Map(ids.map((id) => [id, { row: aggregateRow() }])),
+      fetchHistory: async () => historyRows(10),
+      fetchBuyOrders: async () => ({ volume: 0, orderCount: 0 }),
+    });
+    assert.equal(svc.getCached(), null);
+    const result = await syncAndGet(svc);
+    assert.equal(result.items.length, 1);
+  } finally {
+    rmSync(corruptDir, { recursive: true, force: true });
+  }
+});
+
+test('同一时间只允许一个同步任务：运行期间重复触发会被拒绝，上游只请求一次', async () => {
   const items = [{ id: 1, en: 'A', zh: '甲' }];
   const { service, calls, cleanup } = setup({
     items,
@@ -330,9 +389,22 @@ test('并发调用合并为同一次上游请求', async () => {
     },
   });
   try {
-    const [a, b] = await Promise.all([service.ranking(), service.ranking()]);
+    const first = service.startSync();
+    assert.equal(first.started, true);
+    assert.equal(first.sync.state, 'running');
+    const second = service.startSync();
+    assert.equal(second.started, false);
+    assert.equal(second.sync.state, 'running');
+    await Promise.all([service.waitForSync(), service.waitForSync()]);
     assert.equal(calls.aggregates, 1);
-    assert.equal(a.items[0].id, b.items[0].id);
+    assert.equal(service.status().state, 'done');
+    assert.equal(service.getCached().items[0].id, 1);
+
+    // 结束后可以再次同步
+    const third = service.startSync();
+    assert.equal(third.started, true);
+    await service.waitForSync();
+    assert.equal(calls.aggregates, 2);
   } finally {
     cleanup();
   }
