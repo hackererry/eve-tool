@@ -108,9 +108,11 @@ function chunk(list, size) {
   return out;
 }
 
-async function fetchPrices(ids, refresh) {
+async function fetchPrices(ids, refresh, { merge = false } = {}) {
+  const unique = [...new Set(ids)];
+  if (!unique.length) return;
   const parts = await Promise.all(
-    chunk([...new Set(ids)], PRICE_CHUNK).map((part) => api(`/api/prices?hub=${encodeURIComponent(state.hubId)}&ids=${part.join(',')}${refresh ? '&refresh=1' : ''}`)),
+    chunk(unique, PRICE_CHUNK).map((part) => api(`/api/prices?hub=${encodeURIComponent(state.hubId)}&ids=${part.join(',')}${refresh ? '&refresh=1' : ''}`)),
   );
   const prices = {};
   const adjusted = {};
@@ -120,8 +122,13 @@ async function fetchPrices(ids, refresh) {
     Object.assign(adjusted, part.adjusted);
     missing.push(...part.missing);
   }
-  state.prices = prices;
-  state.adjusted = adjusted;
+  if (merge) {
+    Object.assign(state.prices, prices);
+    Object.assign(state.adjusted, adjusted);
+  } else {
+    state.prices = prices;
+    state.adjusted = adjusted;
+  }
   state.priceInfo = { provider: parts[0]?.provider ?? 'cache', stale: parts.some((p) => p.stale), missing, at: new Date() };
 }
 
@@ -824,7 +831,14 @@ async function loadProducts(refresh = false) {
     await withLoading(async () => {
       for (const p of state.products) await ensureGraph(p.id);
       mergeNodes();
-      await fetchPrices(priceIds(), refresh);
+      const allIds = priceIds();
+      if (refresh) {
+        await fetchPrices(allIds, true);
+      } else {
+        // 只补拉当前没有价格的物品；已有价格（即使缓存时间较长）不因加入/删除成品而整批重新请求，需要更新时用「刷新价格」
+        const missingIds = allIds.filter((id) => state.prices[id] == null);
+        if (missingIds.length) await fetchPrices(missingIds, false, { merge: true });
+      }
       await fetchIndices(false);
       recalc();
     });

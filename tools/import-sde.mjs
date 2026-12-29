@@ -15,6 +15,7 @@ import { Readable } from 'node:stream';
 import { createInterface } from 'node:readline';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { logOutbound } from '../src/outbound.mjs';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const OUT_DIR = join(ROOT, 'data', 'sde');
@@ -109,11 +110,19 @@ async function withRetry(fn, label, tries = 4) {
 }
 
 async function openUrl(url, timeoutMs = 20 * 60 * 1000) {
-  const res = await fetch(url, {
-    headers: { 'User-Agent': USER_AGENT, 'Accept-Encoding': 'gzip' },
-    signal: AbortSignal.timeout(timeoutMs),
-    redirect: 'follow',
-  });
+  const started = Date.now();
+  let res;
+  try {
+    res = await fetch(url, {
+      headers: { 'User-Agent': USER_AGENT, 'Accept-Encoding': 'gzip' },
+      signal: AbortSignal.timeout(timeoutMs),
+      redirect: 'follow',
+    });
+  } catch (err) {
+    logOutbound({ method: 'GET', url, error: err?.message ?? String(err), ms: Date.now() - started });
+    throw err;
+  }
+  logOutbound({ method: 'GET', url, status: res.status, ms: Date.now() - started });
   if (!res.ok) throw new Error(`HTTP ${res.status} ${url}`);
   return res;
 }

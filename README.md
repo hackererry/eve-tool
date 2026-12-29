@@ -25,7 +25,7 @@ npm start
 
 | 命令 | 作用 |
 | --- | --- |
-| `npm start` | 启动网页界面。`npm start -- --no-open` 不自动打开浏览器，`npm start -- --port 9000` 指定端口。默认对每个请求输出一行访问日志（时间、客户端 IP、方法、URL、状态码、耗时）；`--no-access-log` 或环境变量 `ACCESS_LOG=0` 关闭，`--access-log-file <路径>` 或环境变量 `ACCESS_LOG_FILE` 改为追加写入文件 |
+| `npm start` | 启动网页界面。`npm start -- --no-open` 不自动打开浏览器，`npm start -- --port 9000` 指定端口。默认对每个请求输出一行访问日志（时间、客户端 IP、方法、URL、状态码、耗时）；`--no-access-log` 或环境变量 `ACCESS_LOG=0` 关闭，`--access-log-file <路径>` 或环境变量 `ACCESS_LOG_FILE` 改为追加写入文件。服务主动调用外部接口（fuzzwork、ESI、SDE 下载）也会逐次记录 `[external] 时间 方法 URL → 状态码/错误 耗时`，默认输出到终端日志；`--external-log-file <路径>` 或环境变量 `EXTERNAL_LOG_FILE` 可单独追加写入文件 |
 | `npm run dev` | 开发模式：监听 `src/`、`web/`、`tools/` 的文件变化并自动重启服务（不自动打开浏览器，打开一次 <http://127.0.0.1:8765/>，改完刷新浏览器即可） |
 | `npm run import` | 下载 / 更新 SDE 数据（已是最新时自动跳过，`npm run import -- --force` 强制重导） |
 | `npm run calc -- 地精灵 II 10 make` | 命令行直接算一个成品，结果输出到终端（`--chars=3` 另给出 3 个满技能角色的并行完成用时） |

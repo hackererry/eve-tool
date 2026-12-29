@@ -13,6 +13,7 @@ import { dirname, extname, join, normalize, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { importSde } from '../tools/import-sde.mjs';
 import { HotProductsService } from './hot.mjs';
+import { setOutboundLogger } from './outbound.mjs';
 import { HUBS, MarketDataService } from './prices.mjs';
 import { Sde } from './sde.mjs';
 import { recommendSurplus } from './surplus.mjs';
@@ -45,7 +46,7 @@ class HttpError extends Error {
 function parseArgs(argv) {
   const envAccessLog = process.env.ACCESS_LOG;
   const accessLog = envAccessLog !== '0' && envAccessLog !== 'false';
-  const args = { port: 8765, host: '127.0.0.1', open: true, accessLog, accessLogFile: process.env.ACCESS_LOG_FILE || '' };
+  const args = { port: 8765, host: '127.0.0.1', open: true, accessLog, accessLogFile: process.env.ACCESS_LOG_FILE || '', externalLogFile: process.env.EXTERNAL_LOG_FILE || '' };
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
     if (arg === '--no-open') args.open = false;
@@ -56,6 +57,8 @@ function parseArgs(argv) {
     else if (arg === '--no-access-log') args.accessLog = false;
     else if (arg === '--access-log-file') args.accessLogFile = argv[++i];
     else if (arg.startsWith('--access-log-file=')) args.accessLogFile = arg.slice('--access-log-file='.length);
+    else if (arg === '--external-log-file') args.externalLogFile = argv[++i];
+    else if (arg.startsWith('--external-log-file=')) args.externalLogFile = arg.slice('--external-log-file='.length);
   }
   if (!Number.isInteger(args.port) || args.port < 0 || args.port > 65535) throw new Error('--port 需要是 0~65535 的整数');
   return args;
@@ -362,6 +365,21 @@ export function createHandler({ sde, market, hot = null, hubs = HUBS, runImport 
 
 async function main() {
   const args = parseArgs(process.argv.slice(2));
+  // 所有出站接口调用（fuzzwork / ESI / SDE 下载）记入日志：默认输出到终端，可写入独立文件
+  if (args.externalLogFile) {
+    const file = args.externalLogFile;
+    setOutboundLogger((line) => {
+      try {
+        appendFileSync(file, `${line}\n`, 'utf8');
+      } catch (err) {
+        log(`写入外部接口日志失败 ${file}: ${err.message}`);
+      }
+    });
+    log(`外部接口日志：写入 ${file}`);
+  } else {
+    setOutboundLogger(log);
+    log('外部接口日志：输出到当前终端');
+  }
   if (!existsSync(join(DATA_DIR, 'sde', 'meta.json'))) {
     log('没有找到 SDE 数据，开始首次导入（约 1~5 分钟，取决于网络）…');
     await importSde();

@@ -9,16 +9,26 @@
  * 直接取最低卖价会把东西算成白送。这里同时取“最低价”和“5% 分位价”
  * （从最优一侧累计成交量到 5% 时的价格），最低价明显偏低时改用分位价。
  *
- * 所有数据落盘缓存到 data/cache/，并按上游 Expires 头过期。
+ * 所有数据落盘缓存到 data/cache/，并按上游 Expires 头过期；本地再设最小/最大缓存时长，
+ * 避免上游给的过期时间过短（如 1～5 分钟）导致频繁刷新外部接口。
  */
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { logOutbound } from './outbound.mjs';
 
 const USER_AGENT = 'eve-indy-calc/0.1 (local industry calculator)';
 const FUZZWORK_AGGREGATES = 'https://market.fuzzwork.co.uk/aggregates/';
 const ESI = 'https://esi.evetech.net/latest';
 const FUZZWORK_CHUNK = 150;
-const NO_DATA_TTL_MS = 10 * 60_000;
+const NO_DATA_TTL_MS = 60 * 60_000;
+
+// 本地缓存时长（毫秒）：上游 Expires 会夹在 [min, max] 之间
+/** 市场价格（fuzzwork / ESI 挂单）：至少缓存 30 分钟，最多 6 小时，上游没有 Expires 时按 1 小时 */
+const MARKET_PRICE_TTL = { fallback: 60 * 60_000, min: 30 * 60_000, max: 6 * 3_600_000 };
+/** ESI 调整后价格（安装费 EIV）：至少 6 小时，最多 7 天，默认 24 小时 */
+const ADJUSTED_PRICE_TTL = { fallback: 24 * 3_600_000, min: 6 * 3_600_000, max: 7 * 24 * 3_600_000 };
+/** 星系成本指数：至少 30 分钟，最多 24 小时，默认 1 小时 */
+const COST_INDEX_TTL = { fallback: 60 * 60_000, min: 30 * 60_000, max: 24 * 3_600_000 };
 const COST_ACTIVITIES = ['manufacturing', 'reaction', 'invention', 'copying'];
 /** 最低卖价低于 5% 分位价的这个比例时，视为异常挂单。 */
 const SELL_JUNK_RATIO = 0.8;
@@ -73,20 +83,28 @@ function summarizeOrders(orders) {
 export async function get(url, { timeout = 60_000, retries = 3 } = {}) {
   let lastErr;
   for (let attempt = 1; attempt <= retries; attempt++) {
+    const started = Date.now();
+    let res;
     try {
-      const res = await fetch(url, { headers: { 'User-Agent': USER_AGENT, 'Accept-Encoding': 'gzip' }, signal: AbortSignal.timeout(timeout) });
-      if (res.status === 404) return res;
-      if (res.status === 420) {
-        // ESI 限流：等到限流窗口重置后再试
-        const reset = Math.min(Number(res.headers.get('x-esi-error-limit-reset')) || 5000, 60_000);
-        throw new Error(`HTTP 420 限流，${reset}ms 后重试`, { cause: { waitMs: reset } });
-      }
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      return res;
+      res = await fetch(url, { headers: { 'User-Agent': USER_AGENT, 'Accept-Encoding': 'gzip' }, signal: AbortSignal.timeout(timeout) });
     } catch (err) {
+      logOutbound({ method: 'GET', url, error: err?.message ?? String(err), ms: Date.now() - started });
       lastErr = err;
       if (attempt < retries) await new Promise((r) => setTimeout(r, err.cause?.waitMs ?? 800 * 2 ** (attempt - 1)));
+      continue;
     }
+    logOutbound({ method: 'GET', url, status: res.status, ms: Date.now() - started });
+    if (res.status === 404) return res;
+    if (res.status === 420) {
+      // ESI 限流：等到限流窗口重置后再试
+      const reset = Math.min(Number(res.headers.get('x-esi-error-limit-reset')) || 5000, 60_000);
+      lastErr = new Error(`HTTP 420 限流，${reset}ms 后重试`, { cause: { waitMs: reset } });
+    } else if (!res.ok) {
+      lastErr = new Error(`HTTP ${res.status}`);
+    } else {
+      return res;
+    }
+    if (attempt < retries) await new Promise((r) => setTimeout(r, lastErr.cause?.waitMs ?? 800 * 2 ** (attempt - 1)));
   }
   throw lastErr;
 }
@@ -126,7 +144,7 @@ export async function fuzzworkAggregates(hub, ids, { concurrency = 3, delayMs = 
     if (delayMs > 0) await sleep(delayMs);
     const res = await get(`${FUZZWORK_AGGREGATES}?station=${hub.stationId}&types=${chunk.join(',')}`);
     const json = await res.json();
-    const expiresAt = expiryFrom(res, 10 * 60_000, 60_000, 60 * 60_000);
+    const expiresAt = expiryFrom(res, MARKET_PRICE_TTL.fallback, MARKET_PRICE_TTL.min, MARKET_PRICE_TTL.max);
     for (const [id, row] of Object.entries(json)) out.set(Number(id), { row, expiresAt });
   });
   return out;
@@ -315,7 +333,8 @@ export class MarketDataService {
           const entry = await this.fetchEsiOrders(hub, id);
           if (entry) fetched.set(id, entry);
         });
-        if (!fetched.size && ids.length) throw new Error('ESI 没有返回任何挂单');
+        // ESI 正常返回但没有任何挂单（或空间站内无该物品挂单）是有效结果：返回空 Map，
+        // 由上层写入“无数据”缓存，不能当成上游失败，否则每次请求都会重新拉取这些物品。
         return fetched;
       },
     };
@@ -330,7 +349,7 @@ export class MarketDataService {
       const res = await get(`${ESI}/markets/${hub.regionId}/orders/?type_id=${typeId}&page=${page}`, { timeout: 30_000 });
       if (res.status === 404) break;
       const body = await res.json();
-      expiresAt ??= expiryFrom(res, 5 * 60_000, 60_000, 30 * 60_000);
+      expiresAt ??= expiryFrom(res, MARKET_PRICE_TTL.fallback, MARKET_PRICE_TTL.min, MARKET_PRICE_TTL.max);
       orders.push(...body);
       pages = Number(res.headers.get('x-pages')) || 1;
       page++;
@@ -372,7 +391,7 @@ export class MarketDataService {
       const list = await res.json();
       const data = {};
       for (const row of list) if (typeof row.adjusted_price === 'number' && row.adjusted_price > 0) data[row.type_id] = row.adjusted_price;
-      this.adjusted = { expiresAt: expiryFrom(res, 6 * 3_600_000, 3_600_000, 48 * 3_600_000), data, stale: false };
+      this.adjusted = { expiresAt: expiryFrom(res, ADJUSTED_PRICE_TTL.fallback, ADJUSTED_PRICE_TTL.min, ADJUSTED_PRICE_TTL.max), data, stale: false };
       this.writeCache('adjusted.json', this.adjusted);
     } catch (err) {
       if (!this.adjusted?.data) throw err;
@@ -400,7 +419,7 @@ export class MarketDataService {
         for (const c of row.cost_indices ?? []) entry[c.activity] = c.cost_index;
         data[row.solar_system_id] = entry;
       }
-      this.indices = { expiresAt: expiryFrom(res, 5 * 60_000, 60_000, 3_600_000), data, stale: false };
+      this.indices = { expiresAt: expiryFrom(res, COST_INDEX_TTL.fallback, COST_INDEX_TTL.min, COST_INDEX_TTL.max), data, stale: false };
       this.writeCache('cost-indices.json', this.indices);
     } catch (err) {
       if (!this.indices?.data) throw err;
