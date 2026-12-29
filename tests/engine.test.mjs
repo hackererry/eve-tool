@@ -183,7 +183,7 @@ test('矿物类产物：整类选择购买或提炼，自动择优时比较总�
   const PER_BATCH = 278;
   const reprocess = {
     sources: { 20: [21] },
-    entries: { 21: { b: 100, k: 'ore', sk: 1, m: [[20, 400]], n: 'Ore', z: '矿石' } },
+    entries: { 21: { b: 100, k: 'ore', sk: 1, m: [[20, 400]], n: 'Compressed Ore', z: '高密度矿石' } },
   };
   const nodes = { 1: item(1, { recipes: [manufacture([[20, 100]])] }), 20: item(20, { cls: 'mineral' }), 21: item(21, { cls: 'ore' }) };
   const expensiveOre = { 1: { sell: 100, buy: 90 }, 20: { sell: 1, buy: 0.9 }, 21: { sell: 5, buy: 4.5 } }; // 一批 500 ISK，摊到每个矿物约 1.8
@@ -216,7 +216,7 @@ test('矿物类产物：整类选择购买或提炼，自动择优时比较总�
 });
 
 test('矿物按比例折算的提炼成本与整批提炼的成本口径一致', () => {
-  const reprocess = { sources: { 20: [21] }, entries: { 21: { b: 100, k: 'ore', m: [[20, 400]], n: 'Ore', z: '' } } };
+  const reprocess = { sources: { 20: [21] }, entries: { 21: { b: 100, k: 'ore', n: 'Compressed Ore', z: '高密度矿石', m: [[20, 400]] } } };
   const nodes = { 1: item(1, { recipes: [manufacture([[20, 100]])] }), 20: item(20, { cls: 'mineral' }), 21: item(21, { cls: 'ore' }) };
   const prices = { 1: { sell: 100, buy: 90 }, 20: { sell: 1, buy: 0.9 }, 21: { sell: 1, buy: 0.9 } };
   const scaled = run({ nodes, prices, adjusted: { 20: 1 }, reprocess, settings: { productId: 1, qty: 1, mode: 'buy', refineSource: { ore: 'refine' } } });
@@ -388,7 +388,7 @@ test('只对最终选定的工艺树提示“没有市场价格”，备选方�
 
 test('成本构成各项之和等于总成本', () => {
   const inv = { from: 10, runs: 10, prob: 0.34, t: 7800, m: [[DATACORE_A, 1]], s: [], t1: null };
-  const reprocess = { sources: { 20: [21] }, entries: { 21: { b: 100, k: 'ore', m: [[20, 400]], n: 'Ore', z: '' } } };
+  const reprocess = { sources: { 20: [21] }, entries: { 21: { b: 100, k: 'ore', n: 'Compressed Ore', z: '高密度矿石', m: [[20, 400]] } } };
   const nodes = {
     1: item(1, { recipes: [manufacture([[3, 2], [20, 50]], { tech: 2, bpo: false, inv })] }),
     3: item(3, { recipes: [reaction([[20, 100], [4, 5]])] }),

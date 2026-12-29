@@ -62,6 +62,9 @@
     }
     if (route === 'GET /api/low-index') return answer(200, mock.lowIndex);
     if (route === 'GET /api/hot-products') return answer(200, { available: true, data: mock.hot, sync: hotStatus() });
+    if (route === 'POST /api/surplus-recommendations') {
+      return answer(200, { generatedAt: new Date().toISOString(), scanned: 0, skipped: 0, total: 0, items: [] });
+    }
     if (route === 'GET /api/hot-products/status') return answer(200, { sync: hotStatus() });
     if (route === 'POST /api/hot-products/sync') {
       if (hotSync.state === 'running') return answer(409, { error: '热门成品正在同步中，请稍候', sync: hotStatus() });

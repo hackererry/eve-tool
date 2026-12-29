@@ -7,9 +7,9 @@ const TRIT = 10;
 const PYE = 11;
 const MEX = 12;
 const ENTRIES = {
-  1: { b: 100, k: 'ore', m: [[TRIT, 400]] },
-  2: { b: 100, k: 'ore', m: [[TRIT, 150], [PYE, 110]] },
-  3: { b: 100, k: 'ore', m: [[TRIT, 175], [MEX, 70]] },
+  1: { b: 100, k: 'ore', n: 'Compressed Ore 1', z: '高密度矿 1', m: [[TRIT, 400]] },
+  2: { b: 100, k: 'ore', n: 'Compressed Ore 2', z: '高密度矿 2', m: [[TRIT, 150], [PYE, 110]] },
+  3: { b: 100, k: 'ore', n: 'Compressed Ore 3', z: '高密度矿 3', m: [[TRIT, 175], [MEX, 70]] },
 };
 const SOURCES = { [TRIT]: [1, 2, 3], [PYE]: [2], [MEX]: [3] };
 const PRICES = { 1: 11, 2: 17, 3: 32 };
@@ -122,7 +122,7 @@ test('没有市价的原料不参与；全部原料都买不到的产物列为�
 
 test('一种矿石同时带出多种产物时，只需要提炼一次', () => {
   // 矿石 1 和 2 都各出 100 个 21 和 100 个 22
-  const entries = { 1: { b: 1, k: 'ore', m: [[21, 100], [22, 100]] }, 2: { b: 1, k: 'ore', m: [[22, 100], [21, 100]] } };
+  const entries = { 1: { b: 1, k: 'ore', n: 'Compressed Ore 1', z: '高密度矿 1', m: [[21, 100], [22, 100]] }, 2: { b: 1, k: 'ore', n: 'Compressed Ore 2', z: '高密度矿 2', m: [[22, 100], [21, 100]] } };
   const plan = planRefining({
     family: 'ore',
     demands: new Map([[21, 100], [22, 100]]),
@@ -141,9 +141,9 @@ test('一种矿石同时带出多种产物时，只需要提炼一次', () => {
 test('互相带出的矿石组合：全局最优直接选出最便宜的两种，不再来回迭代', () => {
   // 三种产物互相带出下一个：X 出 21 + 22，Y 出 22 + 23，Z 出 23 + 21。
   const entries = {
-    10: { b: 1, k: 'ore', m: [[21, 100], [22, 100]] },
-    11: { b: 1, k: 'ore', m: [[22, 100], [23, 100]] },
-    12: { b: 1, k: 'ore', m: [[23, 100], [21, 100]] },
+    10: { b: 1, k: 'ore', n: 'Compressed Ore 10', z: '高密度矿 10', m: [[21, 100], [22, 100]] },
+    11: { b: 1, k: 'ore', n: 'Compressed Ore 1', z: '高密度矿 1', m: [[22, 100], [23, 100]] },
+    12: { b: 1, k: 'ore', n: 'Compressed Ore 2', z: '高密度矿 2', m: [[23, 100], [21, 100]] },
   };
   const plan = planRefining({
     family: 'ore',
@@ -165,9 +165,9 @@ test('互相带出的矿石组合：全局最优直接选出最便宜的两种�
 test('全局最优会选组合矿石，而不是每种产物各自选最便宜的单独矿石', () => {
   // A 只出 21、B 只出 22，各 100 成本；C 同时出 21 和 22，成本 150。
   const entries = {
-    1: { b: 1, k: 'ore', m: [[21, 100]] },
-    2: { b: 1, k: 'ore', m: [[22, 100]] },
-    3: { b: 1, k: 'ore', m: [[21, 100], [22, 100]] },
+    1: { b: 1, k: 'ore', n: 'Compressed Ore 1', z: '高密度矿 1', m: [[21, 100]] },
+    2: { b: 1, k: 'ore', n: 'Compressed Ore 2', z: '高密度矿 2', m: [[22, 100]] },
+    3: { b: 1, k: 'ore', n: 'Compressed Ore 3', z: '高密度矿 3', m: [[21, 100], [22, 100]] },
   };
   const plan = planRefining({
     family: 'ore',
@@ -181,6 +181,28 @@ test('全局最优会选组合矿石，而不是每种产物各自选最便宜�
   assert.equal(plan.solver, 'global');
   assert.equal(plan.oreCost, 150);
   assert.deepEqual(plan.ores.map((o) => [o.srcId, o.batches]), [[3, 1]]);
+});
+
+test('提炼用原料只选择高密度矿，普通矿石不在候选里也不参与规划', () => {
+  // 矿石 1 是高密度矿（较贵），矿石 2 是普通矿石（更便宜）
+  const entries = {
+    1: { b: 100, k: 'ore', n: 'Compressed Veldspar', z: '高密度凡晶石', m: [[TRIT, 400]] },
+    2: { b: 100, k: 'ore', n: 'Veldspar', z: '凡晶石', m: [[TRIT, 400]] },
+  };
+  const custom = {
+    family: 'ore',
+    demands: new Map([[TRIT, 2800]]),
+    sourcesOf: { [TRIT]: [1, 2] },
+    entries,
+    yieldFraction: YIELD,
+    batchCost: (srcId) => (srcId === 1 ? 2000 : 100),
+    sellValue: () => 0,
+  };
+  const candidates = sourceCandidates({ ...custom, materialId: TRIT, demand: 2800 });
+  assert.deepEqual(candidates.map((c) => c.srcId), [1]);
+  const plan = planRefining(custom);
+  assert.deepEqual(plan.ores.map((o) => o.srcId), [1]);
+  assert.deepEqual(plan.materials.map((m) => m.srcId), [1]);
 });
 
 test('手动指定某种产物的矿石时，会强制该矿石提炼出足够覆盖该产物需求的批数', () => {

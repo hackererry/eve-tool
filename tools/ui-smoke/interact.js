@@ -119,6 +119,11 @@
       /三钛合金|类晶体胶矿|Tritanium/.test(refineText) && /余料盈余明细/.test(refineText) && /盈余产物/.test(refineText) && /估值单价/.test(refineText),
       refineText.slice(refineText.indexOf('余料盈余明细'), refineText.indexOf('余料盈余明细') + 120),
     );
+    check(
+      '提炼方案页有余料消化推荐入口',
+      /余料消化推荐/.test(refineText) && [...document.querySelectorAll('#pane-refine .surplus-recommend button')].some((b) => /分析可消耗余料的成品/.test(text(b))),
+      text(document.querySelector('#pane-refine .surplus-recommend'))?.slice(0, 100),
+    );
 
     // 4) 把“卫星矿石 → 卫星原材料”切换为提炼。隐藏的标签页不会重新渲染，所以先切到这一页再操作
     await clickTab('提炼方案');

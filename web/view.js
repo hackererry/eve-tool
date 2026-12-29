@@ -380,6 +380,7 @@ export function renderRefine(container, result, state, actions) {
             });
             // 下拉框显示当前使用的原料；未手动指定时就是自动选出的那种（标有“自动”）
             const pinnedSrc = state.settings.oreChoice?.[m.id];
+            const effectivePinned = pinnedSrc != null && candidates.some((c) => c.srcId === pinnedSrc) ? pinnedSrc : null;
             const oreLabel = (c) => {
               const entry = reprocess.entries[c.srcId];
               return `${entry.z && entry.z !== entry.n ? `${entry.z} ${entry.n}` : entry.n} · ${entry.b} 单位一批 → ${c.per} 个${c.thin ? '（挂单量不足）' : ''}`;
@@ -394,7 +395,7 @@ export function renderRefine(container, result, state, actions) {
               {
                 class: 'ore-select',
                 'aria-label': `${nameOf(m.id)} 的提炼原料`,
-                value: pinnedSrc == null ? '' : String(pinnedSrc),
+                value: effectivePinned == null ? '' : String(effectivePinned),
                 onchange: () => {
                   const value = select.value;
                   actions.pinOre(m.id, value === '' ? null : Number(value));
@@ -483,6 +484,143 @@ export function renderRefine(container, result, state, actions) {
     }
     nodes.push(h('div', { class: 'group' }, h('h3', null, info.label, modeButtons), ...body));
   }
+
+  // ---- 余料消化推荐 -------------------------------------------------------------------
+  const rec = state.surplusRecommend ?? { loading: false, error: null, data: null };
+  const hasSurplus = Object.values(result.refinePlans ?? {}).some((plan) => !plan.informational && plan.materials?.some((m) => m.surplus > 0.005));
+  const recommendParts = [
+    h('h3', null, '余料消化推荐'),
+    h(
+      'p',
+      { class: 'hint' },
+      '从蓝图库中筛选直接使用上述实际盈余产物作为原料的可制造成品，按当前设置估算单次运行的增量利润；盈余产物按买一价（扣交易税）作为机会成本，只列出比直接出售余料更赚钱的方案。',
+    ),
+    h(
+      'div',
+      { class: 'hot-head-actions' },
+      h(
+        'button',
+        { type: 'button', class: 'btn btn-sm', disabled: rec.loading || !hasSurplus, onclick: () => actions.recommendSurplus?.() },
+        rec.loading ? '分析中…' : '分析可消耗余料的成品',
+      ),
+    ),
+  ];
+  if (!hasSurplus) recommendParts.push(h('p', { class: 'hint' }, '当前实际提炼方案没有盈余产物可用于分析。'));
+  if (rec.loading) recommendParts.push(h('p', { class: 'hint' }, '正在分析可消耗余料的成品……首次可能需要补充大量市场行情，会稍慢一些。'));
+  if (rec.error) recommendParts.push(h('p', { class: 'hint neg' }, `分析失败：${rec.error}`));
+  if (rec.data) {
+    if (!rec.data.items?.length) {
+      recommendParts.push(h('p', { class: 'hint' }, `已扫描 ${fmtInt(rec.data.scanned)} 个直接消耗盈余产物的配方，没有找到比直接出售余料更赚钱的方案。`));
+    } else {
+      const PAGE_SIZE = 10;
+      const allItems = rec.data.items;
+      const categories = new Map();
+      for (const item of allItems) if (item.category) categories.set(String(item.category.id), item.category.zh || item.category.en || `#${item.category.id}`);
+      const activeCategory = categories.has(String(rec.category ?? '')) ? String(rec.category) : '';
+      const activeTech = ['0', '1', '2', '3'].includes(String(rec.tech ?? '')) ? String(rec.tech) : '';
+      const sortKey = ['totalProfit', 'profitPerRun', 'runs'].includes(rec.sort) ? rec.sort : 'totalProfit';
+      const filtered = allItems.filter(
+        (item) => (!activeCategory || String(item.category?.id) === activeCategory) && (!activeTech || String(item.tech ?? 0) === activeTech),
+      );
+      const sorted = [...filtered].sort((a, b) => {
+        if (sortKey === 'profitPerRun') return b.profitPerRun - a.profitPerRun || b.totalProfit - a.totalProfit || a.productId - b.productId;
+        if (sortKey === 'runs') return b.runs - a.runs || b.totalProfit - a.totalProfit || a.productId - b.productId;
+        return b.totalProfit - a.totalProfit || b.profitPerRun - a.profitPerRun || a.productId - b.productId;
+      });
+      const totalPages = Math.max(1, Math.ceil(sorted.length / PAGE_SIZE));
+      const page = Math.min(totalPages - 1, Math.max(0, Number(rec.page) || 0));
+      const pageItems = sorted.slice(page * PAGE_SIZE, (page + 1) * PAGE_SIZE);
+      const categorySelect = h(
+        'select',
+        { id: 'surplus-category', 'aria-label': '按成品类别筛选', onchange: () => actions.surplusCategory?.(categorySelect.value) },
+        h('option', { value: '' }, '全部类别'),
+        ...[...categories].sort((a, b) => a[1].localeCompare(b[1])).map(([id, label]) => h('option', { value: id }, label)),
+      );
+      categorySelect.value = activeCategory;
+      const techSelect = h(
+        'select',
+        { id: 'surplus-tech', 'aria-label': '按科技等级筛选', onchange: () => actions.surplusTech?.(techSelect.value) },
+        h('option', { value: '' }, '全部等级'),
+        h('option', { value: '1' }, 'T1'),
+        h('option', { value: '2' }, 'T2'),
+        h('option', { value: '3' }, 'T3'),
+        h('option', { value: '0' }, '其他 / 反应'),
+      );
+      techSelect.value = activeTech;
+      const pill = (active, label, onclick) =>
+        h('button', { type: 'button', class: `pill${active ? ' is-on' : ''}`, 'aria-pressed': active ? 'true' : 'false', onclick }, label);
+      const controls = h(
+        'div',
+        { class: 'hot-controls' },
+        categorySelect,
+        techSelect,
+        h(
+          'div',
+          { class: 'hot-sort', role: 'group', 'aria-label': '排序方式' },
+          h('span', { class: 'muted' }, '排序：'),
+          pill(sortKey === 'totalProfit', '按总增量利润', () => actions.surplusSort?.('totalProfit')),
+          pill(sortKey === 'profitPerRun', '按单次利润', () => actions.surplusSort?.('profitPerRun')),
+          pill(sortKey === 'runs', '按可做次数', () => actions.surplusSort?.('runs')),
+        ),
+      );
+      const pageInput = h('input', {
+        type: 'number',
+        min: '1',
+        max: String(totalPages),
+        value: String(page + 1),
+        'aria-label': '跳转页码',
+        onkeydown: (event) => {
+          if (event.key === 'Enter') {
+            event.preventDefault();
+            actions.surplusPage?.(Number(pageInput.value) - 1);
+          }
+        },
+      });
+      const pager = h(
+        'div',
+        { class: 'pager' },
+        h('button', { type: 'button', class: 'btn btn-sm', disabled: page <= 0, onclick: () => actions.surplusPage?.(0) }, '首页'),
+        h('button', { type: 'button', class: 'btn btn-sm', disabled: page <= 0, onclick: () => actions.surplusPage?.(page - 1) }, '上一页'),
+        h('span', { class: 'muted' }, '第'),
+        pageInput,
+        h('span', { class: 'muted' }, `/ ${fmtInt(totalPages)} 页`),
+        h('button', { type: 'button', class: 'btn btn-sm', onclick: () => actions.surplusPage?.(Number(pageInput.value) - 1) }, '跳转'),
+        h('button', { type: 'button', class: 'btn btn-sm', disabled: page >= totalPages - 1, onclick: () => actions.surplusPage?.(page + 1) }, '下一页'),
+        h('button', { type: 'button', class: 'btn btn-sm', disabled: page >= totalPages - 1, onclick: () => actions.surplusPage?.(totalPages - 1) }, '末页'),
+        h(
+          'span',
+          { class: 'muted' },
+          sorted.length
+            ? `第 ${fmtInt(page * PAGE_SIZE + 1)}–${fmtInt(Math.min(sorted.length, (page + 1) * PAGE_SIZE))} 项 / 共 ${fmtInt(sorted.length)} 个方案${sorted.length !== allItems.length ? `（全部 ${fmtInt(allItems.length)} 个）` : ''}`
+            : '没有符合筛选条件的方案',
+        ),
+      );
+      recommendParts.push(
+        h('p', { class: 'hint' }, `扫描 ${fmtInt(rec.data.scanned)} 个配方，找到 ${fmtInt(rec.data.total)} 个可盈利方案`),
+        controls,
+        sorted.length
+          ? table(
+              [['成品'], ['消耗余料（每 run）'], ['单次产出', true], ['单次增量利润', true], ['最多可做次数', true], ['预计总增量利润', true], ['']],
+              pageItems.map((item) =>
+                h(
+                  'tr',
+                  null,
+                  h('td', null, h('span', { class: 'zh' }, item.zh || item.en || `#${item.productId}`), item.en && item.en !== item.zh ? h('span', { class: 'en' }, item.en) : null),
+                  h('td', null, item.consumed.map((c) => `${c.zh || c.en} ×${fmtQty(c.qty)}`).join('、')),
+                  h('td', { class: 'num' }, fmtQty(item.outPerRun)),
+                  h('td', { class: 'num' }, fmtIsk(item.profitPerRun, { compact: false })),
+                  h('td', { class: 'num' }, fmtInt(item.runs)),
+                  h('td', { class: 'num' }, fmtIsk(item.totalProfit, { compact: false })),
+                  h('td', null, h('button', { type: 'button', class: 'btn btn-sm', onclick: () => actions.addSurplusProduct?.(item) }, '加入清单')),
+                ),
+              ),
+            )
+          : null,
+      );
+      recommendParts.push(pager);
+    }
+  }
+  nodes.push(h('div', { class: 'surplus-recommend' }, ...recommendParts));
   setContent(container, ...nodes);
 }
 

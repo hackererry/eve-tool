@@ -328,6 +328,36 @@ test('工作区接口：读取、保存、版本冲突、请求体校验与未�
   }
 });
 
+test('余料消化推荐接口：参数校验与正常返回', { skip: skipReason }, async () => {
+  const market = fakeMarket(() => ({ manufacturing: 0.1, reaction: 0.01, invention: 0.02, copying: 0.03 }));
+  market.prices = async (hub, ids) => ({
+    provider: 'test',
+    stale: false,
+    prices: Object.fromEntries(ids.map((id) => [id, { sell: 100, buy: 100, sellP5: 100, buyP95: 100, sellWavg: 100, buyWavg: 100, sellVol: 1e6, buyVol: 1e6, expiresAt: Date.now() + 3600_000 }])),
+    missing: [],
+  });
+  const handle = createHandler({ sde, market, logger: () => {} });
+  async function send(rawBody) {
+    const req = Readable.from([Buffer.from(rawBody)]);
+    req.method = 'POST';
+    req.url = '/api/surplus-recommendations';
+    req.headers = {};
+    req.socket = { remoteAddress: '127.0.0.1' };
+    const res = mockResponse();
+    await handle(req, res);
+    const isJson = (res.headers['Content-Type'] ?? '').includes('json');
+    return { status: res.statusCode, json: isJson ? JSON.parse(res.body) : undefined };
+  }
+  assert.equal((await send('{bad')).status, 400);
+  assert.equal((await send(JSON.stringify({ surplus: [] }))).status, 400);
+  assert.equal((await send(JSON.stringify({ surplus: [{ id: 'x', qty: 1 }] }))).status, 400);
+  assert.equal((await send(JSON.stringify({ surplus: [{ id: 1, qty: 1 }], settings: 'bad' }))).status, 400);
+  const ok = await send(JSON.stringify({ hubId: 'jita', surplus: [{ id: 16647, qty: 1000 }], settings: {} }));
+  assert.equal(ok.status, 200);
+  assert.ok(Number.isInteger(ok.json.scanned));
+  assert.ok(Array.isArray(ok.json.items));
+});
+
 test('热门成品接口：只返回已缓存数据，手动触发后台同步且不允许多个任务同时运行', { skip: skipReason }, async () => {
   const ranking = {
     regionId: 10000002,

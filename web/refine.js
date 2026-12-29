@@ -16,6 +16,12 @@ import { solveLP } from './lp.js';
 
 const eps = 1e-9;
 
+/** 提炼只选用高密度矿（英文名以 Compressed 开头，中文名一般以「高密度」或「压缩」开头）。 */
+export function isHighDensityOre(entry) {
+  if (!entry) return false;
+  return /^Compressed\b/i.test(entry.n ?? '') || /^(高密度|压缩)/.test(entry.z ?? '');
+}
+
 /** 某种原料一批能提炼出的目标产物数量（向下取整，与游戏一致）。 */
 export function yieldPerBatch(entry, materialId, yieldFraction) {
   for (const [id, qty] of entry.m) {
@@ -34,6 +40,7 @@ export function sourceCandidates({ family, materialId, demand, sourcesOf, entrie
   for (const srcId of sourcesOf[materialId] ?? []) {
     const entry = entries[srcId];
     if (!entry || entry.k !== family) continue;
+    if (!isHighDensityOre(entry)) continue;
     const per = yieldPerBatch(entry, materialId, yieldFraction);
     if (per <= 0) continue;
     const cost = batchCost(srcId);
@@ -191,6 +198,7 @@ function planRefiningGlobal({ family, demands, sourcesOf = {}, entries = {}, yie
     for (const srcId of sourcesOf[materialId] ?? []) {
       const entry = entries[srcId];
       if (!entry || entry.k !== family) continue;
+      if (!isHighDensityOre(entry)) continue;
       const per = yieldPerBatch(entry, materialId, yieldFraction);
       if (per <= 0) continue;
       if (batchCost(srcId) == null) continue;

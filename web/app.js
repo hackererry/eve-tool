@@ -74,6 +74,8 @@ const state = {
   planEdit: null,
   /** 热门成品排行榜面板 */
   hot: { open: false, loading: false, error: null, data: null, sync: null, view: 'category', sort: 'avg7', category: '', tech: '' },
+  /** 余料消化推荐（提炼方案页） */
+  surplusRecommend: { loading: false, error: null, data: null, requestId: 0, page: 0, category: '', tech: '', sort: 'totalProfit' },
 };
 let form = null;
 
@@ -411,6 +413,13 @@ function recalc() {
     itemTimeSkills,
   });
   state.result = result;
+  // 方案变化后，旧的余料消化推荐不再适用，丢弃（包括仍在进行中的请求）
+  const rec = state.surplusRecommend;
+  rec.requestId++;
+  rec.loading = false;
+  rec.error = null;
+  rec.data = null;
+  rec.page = 0;
   state.schedule = planSchedule(result.tasks, state.characters, itemTimeSkills, {
     allowSplit: !!state.settings.splitJobs,
     cycleDays: Number(state.settings.planCycleDays) || 0,
@@ -461,6 +470,27 @@ function renderPane() {
     renderRefine($('pane-refine'), result, state, {
       setRefineSource,
       pinOre: (materialId, srcId) => void (srcId == null ? delete state.settings.oreChoice[materialId] : (state.settings.oreChoice[materialId] = srcId), saveSettings(), recalc()),
+      recommendSurplus: () => void recommendSurplus(),
+      addSurplusProduct: (item) => void addSurplusProduct(item),
+      surplusPage: (page) => {
+        state.surplusRecommend.page = Math.max(0, Math.floor(Number(page) || 0));
+        renderPane();
+      },
+      surplusCategory: (value) => {
+        state.surplusRecommend.category = value || '';
+        state.surplusRecommend.page = 0;
+        renderPane();
+      },
+      surplusTech: (value) => {
+        state.surplusRecommend.tech = value || '';
+        state.surplusRecommend.page = 0;
+        renderPane();
+      },
+      surplusSort: (value) => {
+        state.surplusRecommend.sort = ['totalProfit', 'profitPerRun', 'runs'].includes(value) ? value : 'totalProfit';
+        state.surplusRecommend.page = 0;
+        renderPane();
+      },
     });
   } else if (state.tab === 'cost') renderCost($('pane-cost'), result);
   else if (state.tab === 'schedule') {
@@ -679,6 +709,57 @@ function setRefineSource(family, value) {
 /** 计算会用到的全部物品：各成品工艺树里的物品、所有可提炼的原料与提炼产物。 */
 function priceIds() {
   return [...new Set([...Object.keys(state.reprocess.entries ?? {}), ...Object.keys(state.reprocess.names ?? {}), ...[...state.graphs.values()].flatMap((graph) => Object.keys(graph.nodes))])];
+}
+
+// ---- 余料消化推荐 ----------------------------------------------------------------
+/** 当前实际采用的提炼方案里多出来的产物（按物品合计）。 */
+function refineSurplusItems(result) {
+  const map = new Map();
+  for (const plan of Object.values(result?.refinePlans ?? {})) {
+    if (!plan || plan.informational) continue;
+    for (const m of plan.materials ?? []) {
+      if (m.surplus > 0.005) map.set(m.id, (map.get(m.id) ?? 0) + m.surplus);
+    }
+  }
+  return [...map].map(([id, qty]) => ({ id, qty }));
+}
+
+async function recommendSurplus() {
+  const surplus = refineSurplusItems(state.result);
+  if (!surplus.length) {
+    toast('当前实际提炼方案没有盈余产物');
+    return;
+  }
+  const rec = state.surplusRecommend;
+  rec.loading = true;
+  rec.error = null;
+  rec.data = null;
+  rec.page = 0;
+  const requestId = ++rec.requestId;
+  if (state.tab === 'refine') renderPane();
+  try {
+    const data = await api('/api/surplus-recommendations', {
+      method: 'POST',
+      body: { hubId: state.hubId, settings: state.settings, surplus },
+    });
+    if (requestId !== rec.requestId) return;
+    rec.data = data;
+  } catch (err) {
+    if (requestId !== rec.requestId) return;
+    rec.error = err.message;
+  } finally {
+    if (requestId === rec.requestId) {
+      rec.loading = false;
+      if (state.tab === 'refine') renderPane();
+    }
+  }
+}
+
+async function addSurplusProduct(item) {
+  const qty = Math.max(1, Math.round((Number(item.outPerRun) || 1) * (Number(item.runs) || 1)));
+  const existed = state.products.some((p) => p.id === item.productId);
+  await addProduct(item.productId, qty);
+  toast(existed ? `生产清单里已有「${item.zh || item.en}」，未修改数量` : `已加入生产清单：${item.zh || item.en} × ${qty}`);
 }
 
 // ---- 标签页与地址栏 -----------------------------------------------------------------

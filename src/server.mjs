@@ -15,6 +15,7 @@ import { importSde } from '../tools/import-sde.mjs';
 import { HotProductsService } from './hot.mjs';
 import { HUBS, MarketDataService } from './prices.mjs';
 import { Sde } from './sde.mjs';
+import { recommendSurplus } from './surplus.mjs';
 import { WorkspaceConflictError, WorkspaceStore, WorkspaceValidationError } from './workspace.mjs';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
@@ -295,6 +296,22 @@ export function createHandler({ sde, market, hot = null, hubs = HUBS, runImport 
       }
     } else if (routeKey === 'GET /api/sde/status') {
       sendJson(res, 200, { ...sdeJob, current: sde.meta.release, importedAt: sde.meta.importedAt });
+    } else if (routeKey === 'POST /api/surplus-recommendations') {
+      const body = await readJsonBody(req);
+      if (!body || typeof body !== 'object' || Array.isArray(body)) throw new HttpError(400, '请求体必须是对象');
+      if (!Array.isArray(body.surplus) || !body.surplus.length) throw new HttpError(400, 'surplus 必须是非空数组');
+      if (body.surplus.length > 100) throw new HttpError(400, 'surplus 一次最多 100 项');
+      const surplus = [];
+      for (const item of body.surplus) {
+        const id = Number(item?.id);
+        const qty = Number(item?.qty);
+        if (!Number.isInteger(id) || id <= 0 || !Number.isFinite(qty) || qty <= 0) throw new HttpError(400, 'surplus 每项需要正整数 id 和正数 qty');
+        surplus.push({ id, qty });
+      }
+      if (body.settings != null && (typeof body.settings !== 'object' || Array.isArray(body.settings))) throw new HttpError(400, 'settings 必须是对象');
+      const hub = hubById.get(body.hubId) ?? hubs[0];
+      const limit = body.limit == null ? null : Math.min(1000, Math.max(1, Number(body.limit) || 20));
+      sendJson(res, 200, await recommendSurplus({ sde, market, hub, settings: body.settings ?? {}, surplus, limit }));
     } else if (routeKey === 'POST /api/sde/update') {
       if (sdeJob.state === 'running') throw new HttpError(409, '更新正在进行中');
       Object.assign(sdeJob, { state: 'running', message: '正在下载并导入最新 SDE…' });
