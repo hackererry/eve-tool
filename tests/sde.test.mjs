@@ -153,6 +153,9 @@ test('提炼来源表：矿石 / 冰矿 / 卫星矿石 / 未精炼中间物', { 
   // 已停产的聚合压缩矿石不作为原料
   assert.ok(!Object.values(table.entries).some((e) => e.n.startsWith('Batch Compressed ')));
   assert.deepEqual(table.sources[34].includes(1230), true);
+  // 提炼产物名称（包括不在工艺树里的副产品）随表一起下发，供前端显示
+  assert.deepEqual(table.names[34], ['Tritanium', '三钛合金']);
+  assert.ok(table.names[16637], 'Tungsten 等副产品也应有名称');
 });
 
 test('星系与星域：能按名称找到吉他', { skip: skipReason }, () => {

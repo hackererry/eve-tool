@@ -113,6 +113,12 @@
     check('提炼方案页列出三类矿物类产物', document.querySelectorAll('#pane-refine .group').length === 3, document.querySelectorAll('#pane-refine .group').length);
     const oreSelects = [...document.querySelectorAll('#pane-refine .ore-select')];
     check('提炼方案的矿石下拉框显示了当前选用的矿石', oreSelects.length > 0 && oreSelects.every((s) => s.selectedOptions[0]?.textContent.trim().length > 3), oreSelects.slice(0, 3).map((s) => s.selectedOptions[0]?.textContent.slice(0, 24)).join(' | '));
+    const refineText = text($('pane-refine'));
+    check(
+      '提炼方案页的产物显示具体名称并列出余料盈余明细',
+      /三钛合金|类晶体胶矿|Tritanium/.test(refineText) && /余料盈余明细/.test(refineText) && /盈余产物/.test(refineText) && /估值单价/.test(refineText),
+      refineText.slice(refineText.indexOf('余料盈余明细'), refineText.indexOf('余料盈余明细') + 120),
+    );
 
     // 4) 把“卫星矿石 → 卫星原材料”切换为提炼。隐藏的标签页不会重新渲染，所以先切到这一页再操作
     await clickTab('提炼方案');

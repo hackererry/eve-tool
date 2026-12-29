@@ -257,15 +257,21 @@ export class Sde {
   reprocessTable() {
     const sources = {};
     const entries = {};
+    /** 所有可提炼产物的名称：id -> [en, zh]，供前端显示（许多副产物不在成品工艺树里） */
+    const names = {};
     for (const [srcId, r] of this.reprocess) {
       const t = this.types.get(srcId);
       // b = 每批单位数（普通矿石 100 / 冰矿 1 / 旧式批量压缩矿石 1 单位代表一批）
       entries[srcId] = { b: r.b, k: r.k, sk: r.sk, tier: r.tier, basic: r.basic, n: t ? t[0] : `#${srcId}`, z: t ? t[1] : '', m: r.m };
       for (const [matId] of r.m) {
         (sources[matId] ??= []).push(srcId);
+        if (!names[matId]) {
+          const mt = this.types.get(matId);
+          if (mt) names[matId] = [mt[0], mt[1]];
+        }
       }
     }
-    return { sources, entries };
+    return { sources, entries, names };
   }
 
   /** 技能效果：带时间加成或任务槽的技能，以及“对要求它的配方有制造时间加成”的技能名单。 */

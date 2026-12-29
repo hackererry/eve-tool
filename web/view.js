@@ -333,8 +333,10 @@ export function renderRaw(container, result) {
 export function renderRefine(container, result, state, actions) {
   const { reprocess } = state;
   const nodes = [];
-  const nameOf = (id) => state.graph?.nodes[id]?.zh || state.graph?.nodes[id]?.en || reprocess.entries[id]?.n || `#${id}`;
-  const enOf = (id) => (state.graph?.nodes[id]?.en || reprocess.entries[id]?.n) ?? '';
+  const nodeOf = (id) => state.nodes?.[id];
+  const names = reprocess.names ?? {};
+  const nameOf = (id) => nodeOf(id)?.zh || nodeOf(id)?.en || names[id]?.[1] || names[id]?.[0] || reprocess.entries[id]?.z || reprocess.entries[id]?.n || `#${id}`;
+  const enOf = (id) => nodeOf(id)?.en || names[id]?.[0] || reprocess.entries[id]?.n || '';
 
   for (const [family, info] of Object.entries(REFINE_FAMILIES)) {
     const mode = state.settings.refineSource[family];
@@ -360,7 +362,7 @@ export function renderRefine(container, result, state, actions) {
           `提炼率 ${fmtPct(result.refineYield, 1)} · 原料成本 ${fmtIsk(plan.oreCost, { compact: false })}`,
           plan.surplusCredit ? ` · 盈余产物抵扣 ${fmtIsk(plan.surplusCredit, { compact: false })}` : '',
           ` · 净成本 ${fmtIsk(plan.netCost, { compact: false })} ISK · ${compare}`,
-          plan.converged ? '' : ' · （迭代未完全收敛，采用已找到的最佳可行方案）',
+          plan.solver === 'global' ? ' · 自动选矿：全局最优（满足需求的最低矿石采购成本）' : plan.converged ? '' : ' · （迭代未完全收敛，采用已找到的最佳可行方案）',
         ),
         table(
           [['产物'], ['需求', true], ['产量', true], ['提炼用原料（每批产出）', true], ['批数', true], ['提炼单位成本', true], ['市场价', true]],
@@ -382,18 +384,24 @@ export function renderRefine(container, result, state, actions) {
               const entry = reprocess.entries[c.srcId];
               return `${entry.z && entry.z !== entry.n ? `${entry.z} ${entry.n}` : entry.n} · ${entry.b} 单位一批 → ${c.per} 个${c.thin ? '（挂单量不足）' : ''}`;
             };
+            const oreNameOf = (srcId) => {
+              const entry = reprocess.entries[srcId];
+              return entry ? entry.z || entry.n : `#${srcId}`;
+            };
+            const autoLabel = `自动（全局最优）${m.srcId ? ` · 主用 ${oreNameOf(m.srcId)}` : ''}`;
             const select = h(
               'select',
               {
                 class: 'ore-select',
                 'aria-label': `${nameOf(m.id)} 的提炼原料`,
+                value: pinnedSrc == null ? '' : String(pinnedSrc),
                 onchange: () => {
-                  const value = Number(select.value);
-                  // 手动指定后选回自动选出的那种，就恢复为自动
-                  actions.pinOre(m.id, pinnedSrc != null && value === m.srcId ? null : value);
+                  const value = select.value;
+                  actions.pinOre(m.id, value === '' ? null : Number(value));
                 },
               },
-              ...candidates.map((c) => h('option', { value: c.srcId, selected: c.srcId === (pinnedSrc ?? m.srcId) ? true : null }, (c.srcId === m.srcId && pinnedSrc == null ? '自动：' : '') + oreLabel(c))),
+              h('option', { value: '' }, autoLabel),
+              ...candidates.map((c) => h('option', { value: String(c.srcId) }, oreLabel(c))),
             );
             const market = result.helpers.buyUnit(m.id);
             return h('tr', null,
@@ -426,6 +434,52 @@ export function renderRefine(container, result, state, actions) {
             )
           : null,
       );
+
+      // 余料盈余明细：这条提炼路线多出来的产物（没有需求、超出抵消原料成本的部分）
+      const canCredit = state.settings.creditByproducts !== false;
+      const surplusItems = plan.materials.filter((m) => m.surplus > 0.005);
+      if (surplusItems.length) {
+        const thinIds = new Set((result.summary.thinMarket ?? []).map((t) => t.id));
+        const rows = surplusItems
+          .map((m) => {
+            const unitValue = canCredit ? result.helpers.sellValue(m.id, m.surplus) : null;
+            return { m, unitValue, value: unitValue == null ? null : m.surplus * unitValue };
+          })
+          .sort((a, b) => (b.value ?? -1) - (a.value ?? -1) || b.m.surplus - a.m.surplus);
+        const totalValue = rows.reduce((sum, row) => sum + (row.value ?? 0), 0);
+        body.push(
+          h('h3', { style: { margin: '12px 4px 6px', fontSize: '13px' } }, '余料盈余明细'),
+          h(
+            'p',
+            { class: 'hint' },
+            `盈余产物按买一价估值合计 ${fmtIsk(totalValue, { compact: false })} ISK`,
+            ` · 抵扣原料成本 ${fmtIsk(plan.surplusCredit ?? 0, { compact: false })}`,
+            ` · 计入余料盈余 ${fmtIsk(plan.surplusExcess ?? 0, { compact: false })}`,
+            plan.informational ? ' · 当前该类产物按市价购买，以下仅为参考方案，不计入实际成本与利润' : '',
+            canCredit ? '' : ' · 当前未开启「提炼盈余与副产品抵扣」，以下估值仅作参考，不计入成本与利润',
+          ),
+          table(
+            [['盈余产物'], ['盈余数量', true], ['估值单价', true], ['估值金额', true], ['说明']],
+            rows.map(({ m, unitValue, value }) =>
+              h(
+                'tr',
+                null,
+                h('td', null, h('span', { class: 'zh' }, nameOf(m.id)), enOf(m.id) && enOf(m.id) !== nameOf(m.id) ? h('span', { class: 'en' }, enOf(m.id)) : null),
+                h('td', { class: 'num' }, fmtQty(m.surplus)),
+                h('td', { class: 'num' }, unitValue == null ? '—' : fmtUnit(unitValue)),
+                h('td', { class: 'num' }, value == null ? '—' : fmtIsk(value, { compact: false })),
+                h(
+                  'td',
+                  null,
+                  thinIds.has(m.id)
+                    ? h('span', { class: 'neg' }, '超过买一价挂单量')
+                    : h('span', { class: 'muted' }, !canCredit ? '未计入' : unitValue == null ? '缺少市场价格' : '按买一价抵扣'),
+                ),
+              ),
+            ),
+          ),
+        );
+      }
     }
     nodes.push(h('div', { class: 'group' }, h('h3', null, info.label, modeButtons), ...body));
   }

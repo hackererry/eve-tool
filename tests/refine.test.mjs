@@ -80,19 +80,28 @@ test('按比例折算：批数可以是小数，不产生盈余', () => {
   assert.ok(plan.oreCost < planRefining(args(RIFTER_MINERALS)).oreCost);
 });
 
-test('挂单量不够的原料不选，除非没有别的选择', () => {
+test('挂单量不足的矿石最多按挂单量使用，不够的部分改用其它矿石；全都挂单不足时放宽上限', () => {
   const supply = (srcId) => (srcId === 1 ? 5000 : null); // 凡晶石只挂了 5000 单位（50 批）
   const candidates = sourceCandidates(args(new Map([[TRIT, 28000]]), { materialId: TRIT, demand: 28000, supply }));
   assert.deepEqual(candidates.map((c) => [c.srcId, c.thin]), [[3, false], [2, false], [1, true]]);
+  // 全局最优：便宜的凡晶石用满 50 批后，剩下的用更便宜的灼烧岩补足
+  const single = planRefining(args(new Map([[TRIT, 28000]]), { supply }));
+  assert.deepEqual(single.ores.map((o) => [o.srcId, o.batches]), [[1, 50], [2, 134]]);
+  assert.equal(single.materials[0].srcId, 2);
+  // 多产物需求同样遵守挂单上限
   const plan = byId(planRefining(args(RIFTER_MINERALS, { supply })));
-  assert.equal(plan[TRIT].srcId, 3);
+  assert.equal(plan[TRIT].srcId, 1);
+  assert.equal(plan[TRIT].batches, 50);
   // 需求不大时挂单量够用，仍然选最便宜的
   const small = byId(planRefining(args(new Map([[TRIT, 2800]]), { supply })));
   assert.equal(small[TRIT].srcId, 1);
-  // 全都挂单不足时，退而求其次
+  // 全都挂单不足（上限为 0）时放宽限制，仍能给出方案
   const none = sourceCandidates(args(new Map([[TRIT, 28000]]), { materialId: TRIT, demand: 28000, supply: () => 1 }));
   assert.equal(none[0].thin, true);
   assert.equal(none[0].srcId, 1);
+  const relaxed = planRefining(args(new Map([[TRIT, 28000]]), { supply: () => 1 }));
+  assert.equal(relaxed.oreCost, 110000);
+  assert.deepEqual(relaxed.ores.map((o) => [o.srcId, o.batches]), [[1, 100]]);
 });
 
 test('手动指定的原料优先，其它产物仍自动选择', () => {
@@ -129,8 +138,8 @@ test('一种矿石同时带出多种产物时，只需要提炼一次', () => {
   assert.equal(plan.converged, true);
 });
 
-test('迭代进入循环时，退回到已找到的成本最低且满足需求的方案', () => {
-  // 三种产物互相带出下一个：X 出 21 + 22，Y 出 22 + 23，Z 出 23 + 21。逐个扣减会一直绕圈。
+test('互相带出的矿石组合：全局最优直接选出最便宜的两种，不再来回迭代', () => {
+  // 三种产物互相带出下一个：X 出 21 + 22，Y 出 22 + 23，Z 出 23 + 21。
   const entries = {
     10: { b: 1, k: 'ore', m: [[21, 100], [22, 100]] },
     11: { b: 1, k: 'ore', m: [[22, 100], [23, 100]] },
@@ -142,12 +151,47 @@ test('迭代进入循环时，退回到已找到的成本最低且满足需求�
     sourcesOf: { 21: [10], 22: [11], 23: [12] },
     entries,
     yieldFraction: 1,
-    batchCost: () => 1000,
+    batchCost: (srcId) => ({ 10: 1000, 11: 1100, 12: 900 })[srcId],
     sellValue: () => 0,
   });
   const total = (id) => plan.materials.find((m) => m.id === id);
   for (const id of [21, 22, 23]) assert.ok(total(id).produced >= 100, `${id} 产量 ${total(id).produced}`);
-  assert.equal(plan.converged, false);
-  assert.equal(plan.oreCost, 2000); // X + Z 即可覆盖三种产物，比初始的 X + Y + Z 便宜
+  assert.equal(plan.converged, true);
+  assert.equal(plan.solver, 'global');
+  assert.equal(plan.oreCost, 1900); // X + Z 即可覆盖三种产物，比 X + Y + Z 便宜
   assert.deepEqual(plan.ores.map((o) => o.srcId), [10, 12]);
+});
+
+test('全局最优会选组合矿石，而不是每种产物各自选最便宜的单独矿石', () => {
+  // A 只出 21、B 只出 22，各 100 成本；C 同时出 21 和 22，成本 150。
+  const entries = {
+    1: { b: 1, k: 'ore', m: [[21, 100]] },
+    2: { b: 1, k: 'ore', m: [[22, 100]] },
+    3: { b: 1, k: 'ore', m: [[21, 100], [22, 100]] },
+  };
+  const plan = planRefining({
+    family: 'ore',
+    demands: new Map([[21, 100], [22, 100]]),
+    sourcesOf: { 21: [1, 3], 22: [2, 3] },
+    entries,
+    yieldFraction: 1,
+    batchCost: (srcId) => (srcId === 3 ? 150 : 100),
+    sellValue: () => 0,
+  });
+  assert.equal(plan.solver, 'global');
+  assert.equal(plan.oreCost, 150);
+  assert.deepEqual(plan.ores.map((o) => [o.srcId, o.batches]), [[3, 1]]);
+});
+
+test('手动指定某种产物的矿石时，会强制该矿石提炼出足够覆盖该产物需求的批数', () => {
+  const plan = planRefining(
+    args(RIFTER_MINERALS, {
+      pinned: { [TRIT]: 2 },
+      scaled: true,
+    }),
+  );
+  const m = byId(plan);
+  assert.equal(m[TRIT].srcId, 2);
+  assert.ok(m[TRIT].produced >= m[TRIT].demand - 1e-6);
+  assert.ok(m[TRIT].batches * m[TRIT].per >= m[TRIT].demand - 1e-3);
 });

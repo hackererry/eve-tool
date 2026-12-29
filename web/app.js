@@ -676,9 +676,9 @@ function setRefineSource(family, value) {
   recalc();
 }
 
-/** 计算会用到的全部物品：各成品工艺树里的物品，加上所有可提炼的原料。 */
+/** 计算会用到的全部物品：各成品工艺树里的物品、所有可提炼的原料与提炼产物。 */
 function priceIds() {
-  return [...new Set([...Object.keys(state.reprocess.entries), ...[...state.graphs.values()].flatMap((graph) => Object.keys(graph.nodes))])];
+  return [...new Set([...Object.keys(state.reprocess.entries ?? {}), ...Object.keys(state.reprocess.names ?? {}), ...[...state.graphs.values()].flatMap((graph) => Object.keys(graph.nodes))])];
 }
 
 // ---- 标签页与地址栏 -----------------------------------------------------------------
