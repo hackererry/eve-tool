@@ -16,6 +16,9 @@ export { CLASS_LABELS };
 const FILES = ['meta', 'types', 'groups', 'categories', 'marketGroups', 'blueprints', 'invention', 'pi', 'reprocess', 'industry', 'skills', 'regions', 'systems'];
 const ACTIVITY_NAME = { manufacturing: 'manufacture', reaction: 'reaction' };
 
+/** 是否高密度（压缩）矿石：英文名以 Compressed 开头，中文名以「高密度」或「压缩」开头。 */
+const isCompressedOreType = (t) => !!t && (/^Compressed\b/i.test(t[0] ?? '') || /^(高密度|压缩)/.test(t[1] ?? ''));
+
 export class Sde {
   constructor(dir) {
     this.dir = dir;
@@ -84,7 +87,12 @@ export class Sde {
       this.recipesByProduct.get(outId).push(recipe);
     }
 
-    this.reprocess = new Map(Object.entries(readJson(join(this.dir, 'reprocess.json'))).map(([id, r]) => [Number(id), r]));
+    // 矿石 / 冰矿 / 卫星矿只保留高密度（压缩）版本；未精炼中间物（unrefined）保留
+    this.reprocess = new Map(
+      Object.entries(readJson(join(this.dir, 'reprocess.json')))
+        .map(([id, r]) => [Number(id), r])
+        .filter(([id, r]) => r.k === 'unrefined' || isCompressedOreType(this.types.get(id))),
+    );
     this.sourcesOf = new Map();
     for (const [srcId, r] of this.reprocess) {
       for (const [matId] of r.m) {
@@ -135,6 +143,8 @@ export class Sde {
     for (const [productId, recipes] of this.recipesByProduct) {
       const t = this.types.get(productId);
       if (!t) continue;
+      // 非压缩矿石不在搜索/展示中出现
+      if (['ore', 'ice_ore', 'moon_ore'].includes(t[9]) && !isCompressedOreType(t)) continue;
       const en = norm(t[0]);
       const zh = norm(t[1]);
       index.push({

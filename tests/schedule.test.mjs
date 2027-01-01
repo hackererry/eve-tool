@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { calculate } from '../web/engine.js';
-import { characterMeets, characterSlots, defaultCharacter, inventorSkills, jobTimeMultiplier, normalizeCharacter } from '../web/rules.js';
+import { characterAllowsStage, characterMeets, characterSlots, defaultCharacter, inventorSkills, jobTimeMultiplier, normalizeCharacter, stageOfTask, TASK_STAGE_KEYS } from '../web/rules.js';
 import { planSchedule } from '../web/schedule.js';
 import { collectTasks } from '../web/tasks.js';
+import { mergeWorkspaces } from '../web/plans.js';
 
 const near = (actual, expected, tolerance = 1e-9) => assert.ok(Math.abs(actual - expected) <= tolerance * Math.max(1, Math.abs(expected)), `${actual} ≈ ${expected}`);
 /** 指定几项技能，其余为 0。 */
@@ -37,6 +38,62 @@ test('技能门槛：通用技能看对应等级，其它技能看专业配方�
   assert.equal(characterMeets(c, [[11442, 5]]), false);
   assert.equal(characterMeets(c, [[23121, 3]]), false);
   assert.deepEqual(inventorSkills(c), { science: 4, encryption: 2 });
+});
+
+test('任务阶段：按任务类别和物品类型自动划分', () => {
+  assert.equal(stageOfTask({ activity: 'copying' }), 'science');
+  assert.equal(stageOfTask({ activity: 'invention' }), 'science');
+  assert.equal(stageOfTask({ activity: 'reaction', cls: 'moon_processed' }), 'reaction1');
+  assert.equal(stageOfTask({ activity: 'reaction', cls: 'moon_advanced' }), 'reaction2');
+  assert.equal(stageOfTask({ activity: 'manufacturing', cls: 'component', tech: 0 }), 'component');
+  assert.equal(stageOfTask({ activity: 'manufacturing', cls: 'other', tech: 2 }), 't2final');
+  assert.equal(stageOfTask({ activity: 'manufacturing', cls: 'other', tech: 1 }), 't1');
+  assert.equal(stageOfTask({ activity: 'manufacturing', cls: 'fuel_block', tech: 0 }), 't1');
+});
+
+test('任务汇总：每个任务带上所属阶段（制造 / 反应 / 科学）', () => {
+  const nodes = {
+    10: { cls: 'moon_processed', recipes: [{ k: 'reaction', tech: 0 }] },
+    11: { cls: 'moon_advanced', recipes: [{ k: 'reaction', tech: 0 }] },
+    12: { cls: 'fuel_block', recipes: [{ k: 'manufacture', tech: 0 }] },
+    13: { cls: 'other', recipes: [{ k: 'manufacture', tech: 1 }] },
+    14: { cls: 'component', recipes: [{ k: 'manufacture', tech: 0 }] },
+    15: { cls: 'other', recipes: [{ k: 'manufacture', tech: 2 }] },
+    5: { en: 'T1', zh: '' },
+  };
+  const inv = { bpcs: 1, attempts: 1, copyTimeBase: 240, inventionTimeBase: 7800, invSkills: [], t1MaxRuns: 600, t1Product: 5, from: 6 };
+  const roots = [
+    make(10, 1, [], { activity: 'reaction' }),
+    make(11, 1, [], { activity: 'reaction' }),
+    make(12, 1),
+    make(13, 1),
+    make(14, 1),
+    make(15, 1, [], { bpc: inv }),
+  ];
+  const { tasks } = collectTasks(roots, nodes);
+  const stageOf = Object.fromEntries(tasks.map((t) => [t.key, t.stage]));
+  assert.equal(stageOf['m:10:0'], 'reaction1');
+  assert.equal(stageOf['m:11:0'], 'reaction2');
+  assert.equal(stageOf['m:12:0'], 't1'); // 燃料块
+  assert.equal(stageOf['m:13:0'], 't1'); // T1 物品
+  assert.equal(stageOf['m:14:0'], 'component');
+  assert.equal(stageOf['m:15:0'], 't2final');
+  assert.equal(stageOf['c:15'], 'science');
+  assert.equal(stageOf['i:15'], 'science');
+});
+
+test('角色负责阶段：默认全选，旧数据没有阶段字段也按全选处理，非法值被过滤', () => {
+  assert.deepEqual(defaultCharacter('a').stages, TASK_STAGE_KEYS);
+  const kept = normalizeCharacter({ id: 'x', name: 'x', skills: {}, stages: ['science', 't1', 'bad', 't1'] });
+  assert.deepEqual(kept.stages, ['t1', 'science']); // 按固定顺序、去重、过滤非法值
+  assert.deepEqual(normalizeCharacter({ id: 'y', name: 'y', skills: {}, stages: [] }).stages, []); // 全部不负责
+  const old = normalizeCharacter({ id: 'z', name: 'z', skills: {} });
+  assert.deepEqual(old.stages, TASK_STAGE_KEYS);
+  assert.equal(characterAllowsStage(old, 'component'), true);
+  assert.equal(characterAllowsStage(kept, 'component'), false);
+  assert.equal(characterAllowsStage(kept, 'science'), true);
+  assert.equal(characterAllowsStage(kept, undefined), true); // 没有阶段的任务不限制
+  assert.equal(characterAllowsStage({ skills: {} }, 't1'), true);
 });
 
 // ---- 排程 ------------------------------------------------------------------------
@@ -145,6 +202,49 @@ test('排程：反应和科学任务用各自的任务槽，互不占用', () =>
   assert.equal(mixed.makespan, 3600); // 反应槽、制造槽、科学槽各一个，三件事同时做
 });
 
+test('排程：按角色负责的阶段过滤任务，没人负责的阶段列为未排', () => {
+  const withStages = (name, stages) => normalizeCharacter({ id: name, name, skills: { ...NO_SKILLS }, stages });
+  const a = withStages('a', ['reaction1', 'component']);
+  const b = withStages('b', ['reaction2', 't1', 't2final', 'science']);
+  const tasks = [
+    task('r1', 1, { activity: 'reaction', stage: 'reaction1' }),
+    task('r2', 1, { activity: 'reaction', stage: 'reaction2' }),
+    task('c', 1, { stage: 'component' }),
+    task('t1', 1, { stage: 't1' }),
+    task('t2', 1, { stage: 't2final' }),
+    task('s', 1, { activity: 'invention', maxRuns: 1, stage: 'science' }),
+  ];
+  const schedule = planSchedule(tasks, [a, b]);
+  assert.equal(schedule.unscheduled.length, 0);
+  const assigned = Object.fromEntries(schedule.scheduled.map((t) => [t.key, [...new Set(t.chunks.map((c) => c.character))]]));
+  assert.deepEqual(assigned.r1, [0]);
+  assert.deepEqual(assigned.c, [0]);
+  assert.deepEqual(assigned.r2, [1]);
+  assert.deepEqual(assigned.t1, [1]);
+  assert.deepEqual(assigned.t2, [1]);
+  assert.deepEqual(assigned.s, [1]);
+
+  // 没有角色负责 component：该阶段任务进入 unscheduled，其它阶段照常排
+  const noComponent = withStages('b', ['reaction1', 'reaction2', 't1', 't2final', 'science']);
+  const partial = planSchedule(tasks, [noComponent]);
+  assert.deepEqual(partial.unscheduled.map((t) => t.key), ['c']);
+  assert.equal(partial.scheduled.length, 5);
+
+  // 角色什么都没勾：所有带阶段的任务都不排；没有阶段字段的旧任务不受限制
+  const nobody = withStages('n', []);
+  const blocked = planSchedule([...tasks, task('legacy', 1)], [nobody]);
+  assert.deepEqual(blocked.scheduled.map((t) => t.key), ['legacy']);
+  assert.equal(blocked.unscheduled.length, tasks.length);
+
+  // 周期模式（会先按周期产能切批）同样遵守阶段分工
+  const cyclic = planSchedule(tasks, [a, b], null, { cycleDays: 1 });
+  assert.equal(cyclic.unscheduled.length, 0);
+  for (const t of cyclic.scheduled) {
+    const expected = t.stage === 'reaction1' || t.stage === 'component' ? 0 : 1;
+    assert.ok(t.chunks.every((c) => c.character === expected), `${t.key} 应派给角色 ${expected}，实际 ${t.chunks.map((c) => c.character)}`);
+  }
+});
+
 // ---- 任务汇总 ---------------------------------------------------------------------
 const make = (id, runs, children = [], extra = {}) => ({ id, en: `T${id}`, zh: `物品${id}`, kind: 'make', k: 'manufacture', recipe: 0, children, detail: { activity: 'manufacturing', runs, maxRuns: 100, baseTime: 60, skills: [[11442, 1]], ...extra } });
 
@@ -159,6 +259,65 @@ test('任务汇总：同一物品的工序合并，先后关系保留，T2 补�
   assert.deepEqual(by['m:4:0'].needs, ['i:4']);
   assert.deepEqual(by['i:4'].needs, ['c:4']);
   assert.equal(droppedEdges, 0);
+});
+
+test('排程：上游没人做时，依赖它的工序也不排，并标明原因（不把缺失的前置当成已完成）', () => {
+  const worker = char('w', { massProduction: 0, reactions: 0 });
+  const tasks = [
+    task('raw', 1, { activity: 'reaction', skills: [[45746, 5]] }), // 没有角色满足反应技能
+    task('part', 1, { needs: ['raw'] }),
+    task('final', 1, { needs: ['part'] }),
+    task('free', 1), // 不依赖任何前置，照常排
+  ];
+  for (const options of [{}, { cycleDays: 1 }, { allowSplit: true }]) {
+    const schedule = planSchedule(tasks, [worker], null, options);
+    assert.deepEqual(schedule.scheduled.map((t) => t.key), ['free'], JSON.stringify(options));
+    const byKey = Object.fromEntries(schedule.unscheduled.map((t) => [t.key, t]));
+    assert.equal(byKey.raw.unscheduledReason, 'unassigned');
+    assert.equal(byKey.part.unscheduledReason, 'prerequisite');
+    assert.deepEqual(byKey.part.blockedBy, ['raw']);
+    assert.equal(byKey.final.unscheduledReason, 'prerequisite'); // 传递：上游的上游没人做
+    near(schedule.makespan, 3600);
+  }
+});
+
+test('任务汇总：同一工序被多处引用时，用量比例 = 合计上游 run ÷ 合计本任务 run', () => {
+  // 成品 1、3 各用 1 run 的物品 2；物品 2 每 run 用 4.5 run 的物品 4
+  const inner = make(2, 1, [make(4, 4.5)]);
+  const { tasks } = collectTasks([make(1, 1, [inner]), make(3, 1, [inner])], {});
+  const by = Object.fromEntries(tasks.map((t) => [t.key, t]));
+  assert.equal(by['m:2:0'].runs, 2);
+  assert.equal(by['m:2:0'].needRatios['m:4:0'], 4.5); // 逐处把比例相加会得到 9
+  assert.equal(by['m:1:0'].needRatios['m:2:0'], 1);
+  assert.equal('needRuns' in by['m:2:0'], false);
+});
+
+test('任务汇总：多个成品共用的 T2 中间产物，蓝图副本与发明次数按合计 run 数算', () => {
+  const bpc = { bpcs: 2, runs: 10, attempts: 0.5, copyTimeBase: 240, inventionTimeBase: 7800, invSkills: [], t1MaxRuns: 600, t1Product: 5, from: 6 };
+  const { tasks } = collectTasks([make(1, 1, [make(4, 15, [], { bpc })]), make(3, 1, [make(4, 15, [], { bpc })])], { 5: { en: 'T1', zh: '' } });
+  const by = Object.fromEntries(tasks.map((t) => [t.key, t]));
+  assert.equal(by['m:4:0'].runs, 30);
+  assert.equal(by['c:4'].runs, 2); // 30 run ÷ 每张 10 run = 3 张 × 期望 0.5 次尝试 → 2 次（只按第一处算是 1 次）
+  assert.equal(by['i:4'].runs, 2);
+});
+
+test('引擎：成品没有任何工序时每工时利润不适用（null），不是 Infinity', () => {
+  const result = calculate({
+    productId: 1,
+    products: [{ id: 1, qty: 1 }],
+    nodes: { 1: item(1, { recipes: [manufacture([[2, 100]])] }), 2: item(2) },
+    reprocess: { sources: {}, entries: {} },
+    structures: [],
+    rigs: [],
+    filters: {},
+    decryptors: [],
+    priceOf: (id, side) => ({ 1: { sell: 100, buy: 90 }, 2: { sell: 10, buy: 8 } })[id]?.[side] ?? null,
+    adjustedOf: () => null,
+    settings: { mode: 'buy' },
+    decisions: { 1: { kind: 'buy' } }, // 成品本身也指定为购买，整棵树没有任何工序
+  });
+  assert.equal(result.summary.jobSeconds, 0);
+  assert.equal(result.summary.profitPerJobHour, null);
 });
 
 test('任务汇总：两个成品互相依赖时丢掉会让关系成环的那条', () => {
@@ -331,4 +490,39 @@ test('多角色：同一工序不跨角色拆分，先拉满一个角色的周�
   assert.equal(batches[1].runs, 708);
   for (const t of batches) assert.equal(new Set(t.chunks.map((c) => c.character)).size, 1);
   assert.notEqual(batches[0].chunks[0].character, batches[1].chunks[0].character); // 溢出的批次交给另一个角色
+});
+
+test('工作区合并：方案按 id 比较更新时间取新者，只在一边的保留，state 跟随活动方案的来源', () => {
+  const local = {
+    state: { marker: 'local' },
+    plans: {
+      version: 1,
+      activeId: 'a',
+      plans: [
+        { id: 'a', name: 'A 本地', updatedAt: 100, data: {} },
+        { id: 'b', name: 'B 本地', updatedAt: 100, data: {} },
+      ],
+    },
+  };
+  const remote = {
+    state: { marker: 'remote' },
+    plans: {
+      version: 1,
+      activeId: 'b',
+      plans: [
+        { id: 'a', name: 'A 服务器', updatedAt: 50, data: {} },
+        { id: 'b', name: 'B 服务器', updatedAt: 200, data: {} },
+        { id: 'c', name: 'C 服务器', updatedAt: 10, data: {} },
+      ],
+    },
+  };
+  const merged = mergeWorkspaces(local, remote);
+  assert.deepEqual(merged.plans.plans.map((p) => [p.id, p.name]), [['a', 'A 本地'], ['b', 'B 服务器'], ['c', 'C 服务器']]);
+  assert.equal(merged.plans.activeId, 'a'); // 优先本地选中的方案
+  assert.equal(merged.state.marker, 'local'); // 活动方案 A 来自本地
+  // 本地活动方案采用服务器版本时，state 也用服务器的
+  const local2 = { ...local, plans: { ...local.plans, activeId: 'b' } };
+  const merged2 = mergeWorkspaces(local2, remote);
+  assert.equal(merged2.plans.activeId, 'b');
+  assert.equal(merged2.state.marker, 'remote');
 });

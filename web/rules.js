@@ -20,8 +20,121 @@ export const NPC_FACILITY_TAX = 0.0025;
 export const PI_TAXABLE_VALUE = { pi1: 400, pi2: 7200, pi3: 60_000, pi4: 1_200_000 };
 /** 行星原料 -> 一级行星产物的转换比（3000 单位原料出 20 单位 P1）。 */
 export const P0_PER_P1 = 150;
+/**
+ * 行星原料（P0）可生产的星球类型，按 P0 的 typeId 列出。
+ * 来自 SDE 里各星球采集器的物品名（例如「贫瘠行星水基液体采集器」「温和行星自养生物采集器」）。
+ */
+export const PI_P0_PLANETS = {
+  2267: ['气体行星', '熔岩行星', '等离子行星', '风暴行星', '贫瘠行星'], // 基础金属
+  2270: ['贫瘠行星', '等离子行星'], // 贵金属
+  2272: ['冰体行星', '熔岩行星', '等离子行星'], // 重金属
+  2286: ['海洋行星', '冰体行星'], // 浮游生物群
+  2287: ['温和行星', '海洋行星'], // 复杂有机生命体
+  2288: ['温和行星', '贫瘠行星', '海洋行星'], // 碳化合物
+  2305: ['温和行星'], // 自养生物
+  2306: ['熔岩行星', '等离子行星'], // 非立方晶体
+  2307: ['熔岩行星'], // 长英矿物岩浆
+  2308: ['熔岩行星', '等离子行星', '风暴行星'], // 悬浮等离子
+  2309: ['气体行星', '风暴行星'], // 离子溶液
+  2310: ['冰体行星', '气体行星', '风暴行星'], // 稀有气体
+  2311: ['气体行星'], // 活性气体
+  2268: ['温和行星', '贫瘠行星', '海洋行星', '冰体行星', '气体行星', '风暴行星'], // 水基液体
+  2073: ['温和行星', '贫瘠行星', '海洋行星', '冰体行星'], // 微生物
+};
 /** 提炼改装件加成（百分点）：无 / T1 / T2。 */
 export const REFINE_RIG_BONUS = { 0: 0, 1: 1, 2: 3 };
+
+/**
+ * 行星开发设施的资源占用（来源：EVE University「Planetary buildings」）：
+ * 指挥中心升级 V 提供 CPU 25,415 tf / 电网 19,000 MW；
+ * 一级用基础工业设施，二、三级用高级工业设施，四级用高科技工业设施（只能建在贫瘠 / 温和行星），
+ * 另按每颗星球一座发射台估算。采集器与设施间链路不包含在内。
+ */
+export const PI_COLONY = {
+  commandCenter: { cpu: 25415, power: 19000 },
+  facilities: {
+    basic: { cpu: 200, power: 800 },
+    advanced: { cpu: 500, power: 700 },
+    highTech: { cpu: 1100, power: 400 },
+    launchpad: { cpu: 3600, power: 700 },
+  },
+};
+
+/**
+ * 按各类设施数量估算需要多少颗星球（约数）。
+ * 每颗星球最多 10 座工业设施配 1 座发射台（至少 1 座发射台），CPU 与电网取更紧的一项，迭代到稳定。
+ * @param {{basic?:number, advanced?:number, highTech?:number}} counts
+ * @returns {{planets:number, cpu:number, power:number, launchpads:number}}
+ */
+export function planetsForPi({ basic = 0, advanced = 0, highTech = 0 } = {}) {
+  const total = Math.max(0, basic + advanced + highTech);
+  if (!total) return { planets: 0, cpu: 0, power: 0, launchpads: 0 };
+  const cc = PI_COLONY.commandCenter;
+  const f = PI_COLONY.facilities;
+  const cpuOf = basic * f.basic.cpu + advanced * f.advanced.cpu + highTech * f.highTech.cpu;
+  const powerOf = basic * f.basic.power + advanced * f.advanced.power + highTech * f.highTech.power;
+  let planets = Math.max(1, Math.ceil(Math.max(cpuOf / cc.cpu, powerOf / cc.power)));
+  let launchpads = planets;
+  for (let i = 0; i < 30; i++) {
+    launchpads = Math.min(planets, Math.max(1, Math.ceil(total / 10)));
+    const cpu = cpuOf + launchpads * f.launchpad.cpu;
+    const power = powerOf + launchpads * f.launchpad.power;
+    const next = Math.max(1, Math.ceil(Math.max(cpu / cc.cpu, power / cc.power) - 1e-9));
+    if (next === planets) break;
+    planets = next;
+  }
+  return { planets, cpu: cpuOf + launchpads * f.launchpad.cpu, power: powerOf + launchpads * f.launchpad.power, launchpads };
+}
+
+/**
+ * 反过来：给定星球数，按各产物的设施工时占比分配设施，使所有产物尽量同时完成，推算各产物的制造时间。
+ * 每种产物至少 1 座设施（设施类型为 basic / advanced / highTech）；星球容量估算沿用 planetsForPi（含发射台）。
+ * @param {{facility:string, facilityHours:number}[]} items
+ * @param {number} planets
+ * @returns {{feasible:boolean, minPlanets:number, days:number, facilities:number[], times:number[], counts:{basic:number,advanced:number,highTech:number}, colony:object}}
+ */
+export function planetaryScheduleForPlanets(items, planets) {
+  const list = (items ?? []).filter((x) => x && (x.facilityHours ?? 0) > 0);
+  const countOf = (facilities) => {
+    const counts = { basic: 0, advanced: 0, highTech: 0 };
+    list.forEach((x, i) => {
+      if (counts[x.facility] != null) counts[x.facility] += facilities[i];
+    });
+    return counts;
+  };
+  if (!list.length) {
+    const empty = { basic: 0, advanced: 0, highTech: 0 };
+    return { feasible: true, minPlanets: 0, days: 0, facilities: [], times: [], counts: empty, colony: planetsForPi(empty) };
+  }
+  const p = Math.max(1, Math.floor(Number(planets) || 0));
+  const minimum = list.map(() => 1);
+  const minCounts = countOf(minimum);
+  const minColony = planetsForPi(minCounts);
+  if (minColony.planets > p) {
+    // 连每种产物 1 座设施都放不下：给出至少需要的星球数
+    return { feasible: false, minPlanets: minColony.planets, days: Infinity, facilities: list.map(() => 0), times: list.map(() => Infinity), counts: minCounts, colony: minColony };
+  }
+  const facilitiesFor = (days) => list.map((x) => Math.max(1, Math.ceil(x.facilityHours / (24 * days) - 1e-9)));
+  // 二分找能让设施装进 P 颗星球的最短工期；上界是每种产物 1 座设施时的最长工期
+  let lo = 0;
+  let hi = Math.max(...list.map((x) => x.facilityHours / 24));
+  let best = { facilities: minimum, counts: minCounts, colony: minColony };
+  for (let i = 0; i < 50; i++) {
+    const mid = (lo + hi) / 2;
+    if (!(mid > 0)) break;
+    const facilities = facilitiesFor(mid);
+    const counts = countOf(facilities);
+    const colony = planetsForPi(counts);
+    if (colony.planets <= p) {
+      best = { facilities, counts, colony };
+      hi = mid;
+    } else {
+      lo = mid;
+    }
+  }
+  const times = list.map((x, i) => x.facilityHours / (24 * best.facilities[i]));
+  return { feasible: true, minPlanets: minColony.planets, days: Math.max(...times), facilities: best.facilities, times, counts: best.counts, colony: best.colony };
+}
 
 const SECURITY_MULTIPLIER = { hs: 1, ls: 1.9, ns: 2.1 };
 /** 提炼公式中的安等系数（仅在安装了改装件时生效）。 */
@@ -150,6 +263,10 @@ export function defaultSettings() {
     refineSource: { ore: 'buy', ice: 'buy', moon: 'buy' },
     /** 指定某种矿物用哪种矿石提炼（typeId -> 矿石 typeId），留空则自动选最便宜的。 */
     oreChoice: {},
+    /** 提炼选矿的成交量约束（只在有成交量数据时生效），取值范围与含义见 volumeLimits()。 */
+    volumeConstraint: { strictDays: 7, maxDays: 14, lowPercent: 70, lowDays: 20 },
+    /** 矿物类产物直接购买时的买单价格比例（%），含义见 mineralBuyRatio()。 */
+    mineralPurchase: { ratio: 100 },
     skills: {
       reprocessing: 5,
       reprocessingEfficiency: 5,
@@ -176,6 +293,48 @@ export function defaultSettings() {
 }
 
 export const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
+
+/**
+ * 提炼选矿的成交量约束：settings.volumeConstraint 的四个阈值，取整并限制在可填范围内。
+ * 成交历史每天才更新一次，这些阈值决定高密度矿能不能进入提炼方案：
+ *   - strictDays：矿石的采购天数（所需数量 ÷ 日均可采购量）必须小于几天，先按它求解；
+ *   - maxDays：采购超过几天的矿石直接剔除，strictDays 买不齐时放宽到它；strictDays 大于它时按它算；
+ *   - lowPercent：近 30 天里，日成交量低于 30 日均值的百分之多少算低成交；
+ *   - lowDays：近 30 天里低成交达到几天的矿石剔除（成交断断续续，均值被个别几天拉高）。
+ * 缺失或不合法的值用默认值。
+ * @param {object} [settings]
+ * @returns {{strictDays:number, maxDays:number, lowPercent:number, lowDays:number}}
+ */
+export function volumeLimits(settings) {
+  const v = settings?.volumeConstraint ?? {};
+  const whole = (value, fallback, min, max) => {
+    const n = Math.round(Number(value));
+    // 缺失或不合法的值用默认值，但同样受范围限制（例如剔除天数设成 5 时，“必须小于”的默认值 7 要按 5 算）
+    return clamp(Number.isFinite(n) && n > 0 ? n : fallback, min, max);
+  };
+  const maxDays = whole(v.maxDays, 14, 1, 60);
+  return {
+    strictDays: whole(v.strictDays, 7, 1, maxDays),
+    maxDays,
+    lowPercent: whole(v.lowPercent, 70, 1, 100),
+    lowDays: whole(v.lowDays, 20, 1, 30),
+  };
+}
+
+/**
+ * 矿物类产物（矿物 / 冰矿产物 / 卫星原材料）直接购买时的买单价格比例：settings.mineralPurchase.ratio，单位 %。
+ * 采购按买一价（挂单收购）计价时，这类产物的购买单价 = 买一价 × 这个比例：
+ *   - 100%：在市场挂买单收购，要付挂单的经纪人费用；
+ *   - 不到 100%：视为场外直接收购（例如直接从矿工手里收，不经过市场），不付挂单费用；
+ *   - 超过 100%：仍是在市场挂买单收购（出价比当前买一价高），要付挂单费用。
+ * 取整并限制在 [10, 200]；缺失或不合法时用默认的 100。
+ * @param {object} [settings]
+ * @returns {number}
+ */
+export function mineralBuyRatio(settings) {
+  const n = Math.round(Number(settings?.mineralPurchase?.ratio));
+  return Number.isFinite(n) && n > 0 ? clamp(n, 10, 200) : 100;
+}
 
 /** 合并默认设置与用户设置（深合并一层嵌套对象）。 */
 export function mergeSettings(base, patch) {
@@ -327,6 +486,44 @@ export const CHARACTER_SKILLS = [
 /** 技能 key -> 前置要求。 */
 export const SKILL_PREREQUISITES = Object.fromEntries(CHARACTER_SKILLS.filter((s) => s.requires).map((s) => [s.key, s.requires]));
 
+/**
+ * 任务安排里的制造阶段。角色可以勾选自己负责的阶段，未勾选的阶段的任务不会派给该角色。
+ * 阶段由任务的类别和物品类型自动判定，见 stageOfTask()。
+ */
+export const TASK_STAGES = [
+  { key: 'reaction1', label: '一级反应', hint: '月矿加工的一级反应产物（如二硼硅、微晶合金）' },
+  { key: 'reaction2', label: '二级反应', hint: '二级反应产物（如酚合成物、纳米晶体管）' },
+  { key: 't1', label: '一级制造', hint: 'T1 物品与燃料块（如地精灵 I、氢燃料块）' },
+  { key: 'component', label: '组件制造', hint: '组件类物品（如 R.A.M.、粒子加速装置）' },
+  { key: 't2final', label: 'T2 最终产品制造', hint: 'T2 成品（如地精灵 II）' },
+  { key: 'science', label: '科学（蓝图拷贝 / 发明）', hint: '蓝图拷贝与发明任务' },
+];
+export const TASK_STAGE_KEYS = TASK_STAGES.map((s) => s.key);
+
+/**
+ * 任务的制造阶段：
+ *  - 蓝图拷贝 / 发明 → science；
+ *  - 反应产物为 moon_processed → reaction1，其它反应 → reaction2；
+ *  - 物品类别为 component 的制造 → component；
+ *  - 配方科技等级为 2 的制造（T2 成品）→ t2final；
+ *  - 其余制造（燃料块、T1 物品等）→ t1。
+ * @param {{activity?:string, cls?:string, tech?:number}} task
+ */
+export function stageOfTask({ activity, cls, tech } = {}) {
+  if (activity === 'copying' || activity === 'invention') return 'science';
+  if (activity === 'reaction') return cls === 'moon_processed' ? 'reaction1' : 'reaction2';
+  if (cls === 'component') return 'component';
+  if (Number(tech) === 2) return 't2final';
+  return 't1';
+}
+
+/** 角色是否负责某个阶段；任务没有阶段或角色没有阶段字段（旧数据）时视为不限制。 */
+export function characterAllowsStage(char, stage) {
+  if (!stage) return true;
+  const stages = char?.stages;
+  return !Array.isArray(stages) || stages.includes(stage);
+}
+
 /** 按前置技能自动调整：前置等级不够时，依赖它的高级技能归零。原地修改并返回 skills。 */
 export function applySkillPrerequisites(skills) {
   for (const [key, req] of Object.entries(SKILL_PREREQUISITES)) {
@@ -335,17 +532,26 @@ export function applySkillPrerequisites(skills) {
   return skills;
 }
 
-/** 新建一个满技能（全部 5 级）的角色。 */
+/** 新建一个满技能（全部 5 级）、负责全部阶段的角色。 */
 export function defaultCharacter(name) {
-  return { id: `c${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`, name, skills: Object.fromEntries(CHARACTER_SKILLS.map((s) => [s.key, 5])) };
+  return {
+    id: `c${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`,
+    name,
+    skills: Object.fromEntries(CHARACTER_SKILLS.map((s) => [s.key, 5])),
+    stages: [...TASK_STAGE_KEYS],
+  };
 }
 
-/** 规范化角色：技能等级取 0～5 的整数，缺的补 0；前置技能不够时自动把高级技能归零。 */
+/**
+ * 规范化角色：技能等级取 0～5 的整数，缺的补 0；前置技能不够时自动把高级技能归零。
+ * stages 只保留合法阶段并按固定顺序排列；旧角色没有 stages 字段时默认负责全部阶段（显式空数组保留为空）。
+ */
 export function normalizeCharacter(char) {
   const skills = {};
   for (const { key } of CHARACTER_SKILLS) skills[key] = clamp(Math.round(Number(char?.skills?.[key]) || 0), 0, 5);
   applySkillPrerequisites(skills);
-  return { id: char?.id ?? null, name: char?.name ?? '', skills };
+  const stages = Array.isArray(char?.stages) ? TASK_STAGE_KEYS.filter((key) => char.stages.includes(key)) : [...TASK_STAGE_KEYS];
+  return { id: char?.id ?? null, name: char?.name ?? '', skills, stages };
 }
 
 /** 角色的任务槽数。基础 1 个；高级技能有前置要求，没学到前置时不算。 */
@@ -405,24 +611,7 @@ export function inventionProbability(baseProbability, skills, decryptor = null) 
   return clamp(baseProbability * (1 + (2 * skills.science) / 30 + skills.encryption / 40) * (decryptor?.probMult ?? 1), 0, 1);
 }
 
-// ---- 市场深度 ---------------------------------------------------------------------
-
-/**
- * 估计买入 / 卖出 qty 个单位的成交单价。
- * 数量不超过该侧挂单总量的 5% 时就是最优价（与 5% 分位价的口径一致）；
- * 再往上，向全部挂单的加权均价线性靠拢，达到挂单总量时就是加权均价（保守估计）。
- * @param {{sell:number|null, buy:number|null, sellVol?:number|null, buyVol?:number|null, sellWavg?:number|null, buyWavg?:number|null}} entry 一个物品的价格
- * @param {'sell'|'buy'} side sell 表示从卖单买，buy 表示卖给买单
- */
-export function estimateFill(entry, side, qty) {
-  const best = entry?.[side];
-  if (best == null) return null;
-  const volume = entry?.[side === 'sell' ? 'sellVol' : 'buyVol'];
-  const weighted = entry?.[side === 'sell' ? 'sellWavg' : 'buyWavg'];
-  if (!(qty > 0) || !(volume > 0) || !(weighted > 0)) return best;
-  const share = clamp((qty / volume - 0.05) / 0.95, 0, 1);
-  return best + (weighted - best) * share;
-}
+// ---- 价格可信度 -------------------------------------------------------------------
 
 /** 用于“按买一价抵扣”的估值：取 5% 分位价而不是最高买价，避免被一两单位的高价买单误导。 */
 export function robustPrice(entry, side) {

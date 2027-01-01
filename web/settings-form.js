@@ -80,6 +80,11 @@ export function createSettingsForm(container, { settings, meta, onChange, onDeci
         setIn(settings, path, Math.min(max * scale, Math.max(min * scale, value)));
         onChange();
       },
+      // 失焦时回写实际生效的值（越界的输入已被截到边界，显示要跟计算一致）
+      onchange: () => {
+        if (input.value === '') return;
+        input.value = Number((getIn(settings, path) / scale).toFixed(6));
+      },
     });
     controls.push({
       update: () => {
@@ -152,6 +157,23 @@ export function createSettingsForm(container, { settings, meta, onChange, onDeci
   const refineSource = Object.entries(REFINE_FAMILIES).map(([family, info]) =>
     field(info.label, segmented([['buy', '购买'], ['refine', '提炼'], ['auto', '自动']], `refineSource.${family}`)),
   );
+  /** 矿物类产物直接购买时的买单价格比例：100% 是在市场挂买单收购，不到 100% 是场外直接收购（见 rules.js 的 mineralBuyRatio）。 */
+  const mineralPurchase = [
+    field('购买时按买单价格的比例（%）', numberInput('mineralPurchase.ratio', { min: 10, max: 200 })),
+    h('p', { class: 'hint' }, '三类产物直接购买时（来源选“购买”、自动模式选了购买，或提炼方案里的缺口），单价 = 买一价 × 这个比例。100%：在市场挂买单收购，含挂单的经纪人费用；低于 100%：视为场外直接收购（例如直接从矿工手里收，不经过市场），不付挂单费用；高于 100%：仍按挂单收购计。只在“采购计价”选“买一价（挂单收购）”时生效。'),
+  ];
+  /** 提炼选矿的成交量约束。成交历史来自 ESI，每天更新一次，所以这里是按天的阈值。 */
+  const volumeConstraint = [
+    h('div', { class: 'field-row' },
+      field('矿石采购天数必须小于（天）', numberInput('volumeConstraint.strictDays', { min: 1, max: 60 })),
+      field('采购超过几天剔除（天）', numberInput('volumeConstraint.maxDays', { min: 1, max: 60 })),
+    ),
+    h('div', { class: 'field-row' },
+      field('日成交量低于均值多少算低成交（%）', numberInput('volumeConstraint.lowPercent', { min: 1, max: 100 })),
+      field('近 30 天低成交达到几天剔除（天）', numberInput('volumeConstraint.lowDays', { min: 1, max: 30 })),
+    ),
+    h('p', { class: 'hint' }, '成交量约束只对有成交历史的提炼方案生效。日均可采购量 = min(7 日均量, 30 日均量)：每种矿石的用量先限制在“必须小于”的天数内能买到的数量，买不齐再放宽到“剔除”的天数；按它也买不到一批的矿石不参与。近 30 天里日成交量低于 30 日均值一定比例的天数太多的矿石同样不参与——成交断断续续，均值被个别几天拉高，实际买不到。'),
+  ];
 
   // ---- 蓝图 -------------------------------------------------------------------------
   const decryptorOptions = [
@@ -167,6 +189,13 @@ export function createSettingsForm(container, { settings, meta, onChange, onDeci
   const applyOverride = () => onDecision({ me: overrideMe.value === '' ? undefined : Number(overrideMe.value), te: overrideTe.value === '' ? undefined : Number(overrideTe.value) });
   overrideMe.addEventListener('input', applyOverride);
   overrideTe.addEventListener('input', applyOverride);
+  // 失焦时把显示值改成实际生效的值（越界的已被截到边界）
+  overrideMe.addEventListener('change', () => {
+    overrideMe.value = currentDecision()?.me ?? '';
+  });
+  overrideTe.addEventListener('change', () => {
+    overrideTe.value = currentDecision()?.te ?? '';
+  });
   controls.push({
     update: () => {
       const decision = currentDecision();
@@ -278,7 +307,7 @@ export function createSettingsForm(container, { settings, meta, onChange, onDeci
   container.replaceChildren(
     section('中间产物默认获取方式', true, field('中间产物默认获取方式', mode), h('p', { class: 'hint' }, '工艺树里每一行都可以单独切换获取方式。')),
     section('价格与出售', true, ...pricing),
-    section('矿物类产物的来源', true, ...refineSource, h('p', { class: 'hint' }, '决定矿物、卫星原材料、冰矿产物是按市价购买，还是购买原料自行提炼（整类统一切换）。用量方案与成本对比见“提炼方案”。')),
+    section('矿物类产物的来源', true, ...refineSource, h('p', { class: 'hint' }, '决定矿物、卫星原材料、冰矿产物是按市价购买，还是购买原料自行提炼（整类统一切换）。用量方案与成本对比见“提炼方案”。'), ...mineralPurchase, ...volumeConstraint),
     section('星系成本指数', true, ...costIndex),
     section('蓝图 ME / TE 与发明', false, ...blueprint),
     section('设施与改装件', false, ...facility),

@@ -8,7 +8,7 @@
  *  - 只返回单次运行增量利润为正的方案，按消耗全部可用余料时的总增量利润排序。
  */
 import { calculate } from '../web/engine.js';
-import { brokerFeeRate, defaultSettings, estimateFill, mergeSettings, robustPrice, salesTaxRate } from '../web/rules.js';
+import { brokerFeeRate, defaultSettings, mergeSettings, robustPrice, salesTaxRate } from '../web/rules.js';
 
 const isPositiveNumber = (v) => Number.isFinite(v) && v > 0;
 
@@ -92,30 +92,27 @@ export async function recommendSurplus({ sde, market, hub, settings = {}, surplu
   const salesTax = salesTaxRate(S.skills);
   const purchaseBroker = S.buySide === 'buy' ? brokerFeeRate(S.skills) : 0;
 
-  // 盈余产物按买一价（扣交易税）作为机会成本：改写它们的价格条目，使引擎的采购价正好等于机会成本
+  // 盈余产物按买一价（扣交易税）作为机会成本：改写它们的价格条目，使引擎的采购价正好等于机会成本（不参考挂单量）
   const entries = { ...prices };
   const opportunityUnit = new Map();
-  for (const [id, qty] of surplusMap) {
+  for (const [id] of surplusMap) {
     const entry = prices[id];
     if (!entry) continue;
-    const filled = estimateFill(entry, 'buy', qty);
+    const buy = entry.buy;
+    if (!(buy > 0)) continue;
     const robust = robustPrice(entry, 'buy');
-    const base = filled == null || filled <= 0 ? null : robust != null && robust > 0 ? Math.min(filled, robust) : filled;
-    if (base == null || !(base > 0)) continue;
-    const unit = base * (1 - salesTax);
+    const unit = (robust != null && robust > 0 ? Math.min(buy, robust) : buy) * (1 - salesTax);
     opportunityUnit.set(id, unit);
     if (S.buySide === 'buy') {
       const raw = unit / (1 + purchaseBroker);
-      entries[id] = { ...entry, buy: raw, buyWavg: raw, buyP95: raw, buyVol: Math.max(entry.buyVol ?? 0, 1e15) };
+      entries[id] = { ...entry, buy: raw, buyP95: raw };
     } else {
-      entries[id] = { ...entry, sell: unit, sellWavg: unit, sellP5: unit, sellVol: Math.max(entry.sellVol ?? 0, 1e15) };
+      entries[id] = { ...entry, sell: unit, sellP5: unit };
     }
   }
 
   const priceOf = (id, side) => entries[id]?.[side] ?? null;
-  const fillPriceOf = (id, side, qty) => estimateFill(entries[id], side, qty);
   const robustPriceOf = (id, side) => robustPrice(entries[id], side);
-  const volumeOf = (id, side) => entries[id]?.[side === 'sell' ? 'sellVol' : 'buyVol'] ?? null;
   const adjustedOf = (id) => adjusted[id] ?? null;
 
   const items = [];
@@ -139,9 +136,7 @@ export async function recommendSurplus({ sde, market, hub, settings = {}, surplu
         filters: sde.industry.filters,
         decryptors: sde.industry.decryptors,
         priceOf,
-        fillPriceOf,
         robustPriceOf,
-        volumeOf,
         adjustedOf,
         settings: S,
         decisions: {},

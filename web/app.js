@@ -1,10 +1,10 @@
 /** 页面逻辑：加载数据、保存状态、把设置和计算结果接到界面上。 */
 import { debounce, fmtIsk, fmtTime, h } from './format.js';
 import { calculate } from './engine.js';
-import { defaultCharacter, defaultSettings, estimateFill, mergeSettings, normalizeCharacter, robustPrice } from './rules.js';
+import { defaultCharacter, defaultSettings, mergeSettings, mineralBuyRatio, normalizeCharacter, robustPrice, volumeLimits } from './rules.js';
 import { planSchedule } from './schedule.js';
 import { createSettingsForm } from './settings-form.js';
-import { initTooltip, renderCost, renderRaw, renderRefine, renderSummary, renderTree } from './view.js';
+import { initTooltip, renderCost, renderIntermediates, renderPlanetary, renderRaw, renderRefine, renderSummary, renderTree } from './view.js';
 import { renderPlan, renderPlanBar, renderProductPicker } from './plan-view.js';
 import { renderHotPanel } from './hot-view.js';
 import {
@@ -14,6 +14,7 @@ import {
   deletePlan,
   emptyStore,
   loadPlanStore,
+  mergeWorkspaces,
   normalizeDecisions,
   normalizePlanData,
   normalizeSystem,
@@ -53,11 +54,18 @@ const state = {
   schedule: null,
   prices: {},
   adjusted: {},
+  /** 压缩矿石的成交历史统计：id -> { avg7, avg30, lastDate, days, windowEnd, stale }（days 是最近 30 天的每日成交量） */
+  volumes: {},
+  volumeInfo: { loaded: false, error: null, stale: false, missing: 0, at: null, asOf: null },
   indices: null,
   priceInfo: null,
   settings: defaultSettings(),
   decisions: {},
   expanded: new Set(['r']),
+  /** 行星产物页按多少天排产（算所需设施数量用） */
+  planetaryDays: 1,
+  /** 行星产物页手动设定的星球数；有值时按星球数反推各产物制造时间 */
+  planetaryPlanets: null,
   tab: 'tree',
   result: null,
   searchActive: 0,
@@ -72,6 +80,10 @@ const state = {
   syncStatus: 'synced',
   /** 方案栏里的名称输入状态：{ mode: 'saveAs' | 'rename', value } */
   planEdit: null,
+  /** 工作区历史快照面板：{ open, loading, error, items } */
+  planHistory: { open: false, loading: false, error: null, items: [] },
+  /** 界面折叠状态（仅显示，不影响计算）：生产清单、汇总里的各成品明细 */
+  collapsed: { plan: false, summaryProducts: false },
   /** 热门成品排行榜面板 */
   hot: { open: false, loading: false, error: null, data: null, sync: null, view: 'category', sort: 'avg7', category: '', tech: '' },
   /** 余料消化推荐（提炼方案页） */
@@ -108,12 +120,19 @@ function chunk(list, size) {
   return out;
 }
 
+/** 整体取价的请求序号：后发的请求先返回时，丢弃先发请求的结果 */
+let priceRequestSeq = 0;
 async function fetchPrices(ids, refresh, { merge = false } = {}) {
   const unique = [...new Set(ids)];
   if (!unique.length) return;
+  const seq = merge ? priceRequestSeq : ++priceRequestSeq;
+  const hubId = state.hubId;
   const parts = await Promise.all(
-    chunk(unique, PRICE_CHUNK).map((part) => api(`/api/prices?hub=${encodeURIComponent(state.hubId)}&ids=${part.join(',')}${refresh ? '&refresh=1' : ''}`)),
+    chunk(unique, PRICE_CHUNK).map((part) => api(`/api/prices?hub=${encodeURIComponent(hubId)}&ids=${part.join(',')}${refresh ? '&refresh=1' : ''}`)),
   );
+  // 期间切换了贸易枢纽，或又发起了一次整体取价（刷新价格 / 重新加载）：丢弃这次的结果，
+  // 避免旧枢纽、旧价格在后返回时盖回来
+  if (hubId !== state.hubId || seq !== priceRequestSeq) return;
   const prices = {};
   const adjusted = {};
   const missing = [];
@@ -130,6 +149,37 @@ async function fetchPrices(ids, refresh, { merge = false } = {}) {
     state.adjusted = adjusted;
   }
   state.priceInfo = { provider: parts[0]?.provider ?? 'cache', stale: parts.some((p) => p.stale), missing, at: new Date() };
+}
+
+function volumeIds() {
+  const ids = new Set(
+    Object.entries(state.reprocess.entries ?? {})
+      .filter(([, entry]) => entry.k !== 'unrefined')
+      .map(([id]) => id),
+  );
+  // 生产清单里的成品也需要成交历史：用来取 30 日日均价格，比对各成品的单件净售价是否异常偏离
+  for (const p of state.products) ids.add(String(p.id));
+  return [...ids];
+}
+
+/**
+ * 拉取当前压缩矿石的成交历史统计（7/30 日均量与最近 30 天的每日成交量；ESI 市场历史，服务端按天缓存）。
+ * 平时直接用服务端的缓存，不请求 ESI；check 为 true 时让服务端立即探测 ESI 是否发布了新的一天（「刷新价格」时用）。
+ */
+async function fetchVolumes({ check = false } = {}) {
+  const ids = volumeIds();
+  if (!ids.length) {
+    state.volumes = {};
+    state.volumeInfo = { loaded: true, error: null, stale: false, missing: 0, at: new Date(), asOf: null };
+    return;
+  }
+  try {
+    const data = await api(`/api/volumes?hub=${encodeURIComponent(state.hubId)}&ids=${ids.join(',')}${check ? '&check=1' : ''}`);
+    state.volumes = data.volumes ?? {};
+    state.volumeInfo = { loaded: true, error: null, stale: !!data.stale, missing: (data.missing ?? []).length, at: new Date(), asOf: data.asOf ?? null };
+  } catch (err) {
+    state.volumeInfo = { loaded: false, error: err.message, stale: false, missing: 0, at: null, asOf: null };
+  }
 }
 
 async function fetchIndices(refresh) {
@@ -185,7 +235,10 @@ function loadSettings() {
   try {
     const saved = JSON.parse(localStorage.getItem(STORAGE_KEY) ?? 'null');
     if (saved && typeof saved === 'object') {
-      state.settings = mergeSettings(state.settings, saved.settings ?? {});
+      // 原地替换内容，保住设置面板持有的 settings 引用（刷新服务器工作区后面板仍然有效）
+      const merged = mergeSettings(defaultSettings(), saved.settings ?? {});
+      for (const key of Object.keys(state.settings)) delete state.settings[key];
+      Object.assign(state.settings, merged);
       if (saved.hubId && state.meta.hubs.some((x) => x.id === saved.hubId)) state.hubId = saved.hubId;
       if (Array.isArray(saved.products)) {
         state.products = saved.products.map((p) => ({ id: Number(p.id), qty: Math.max(1, Number(p.qty) || 1) })).filter((p) => Number.isInteger(p.id) && p.id > 0);
@@ -269,7 +322,15 @@ function persistNow() {
   }
 }
 
-const saveSettings = debounce(persistNow, 300);
+let settingsSavePending = false;
+const flushSettings = debounce(() => {
+  settingsSavePending = false;
+  persistNow();
+}, 300);
+function saveSettings() {
+  settingsSavePending = true;
+  flushSettings();
+}
 
 // ---- 服务端工作区同步 ----------------------------------------------------------------
 /** 把方案库写入浏览器本地存储，并排队同步到服务器。 */
@@ -300,6 +361,8 @@ function setSyncStatus(status) {
 
 let workspacePushing = false;
 let workspaceDirty = false;
+/** 上传失败后置位：本页还有没同步到服务器的修改，等定时任务重试 */
+let workspaceUnsynced = false;
 
 function workspaceStatePayload() {
   return {
@@ -318,7 +381,7 @@ function queueWorkspaceSync() {
   saveWorkspace();
 }
 
-/** 把当前工作区推送到服务器；并发修改时以当前页面为准覆盖并提示。 */
+/** 把当前工作区推送到服务器；遇到其他页面 / 设备先保存过时不再覆盖，改为加载服务器最新数据。 */
 async function pushWorkspace({ keepalive = false } = {}) {
   if (!state.workspaceEnabled) return;
   if (workspacePushing) {
@@ -328,16 +391,25 @@ async function pushWorkspace({ keepalive = false } = {}) {
   workspacePushing = true;
   workspaceDirty = false;
   const payload = { baseRev: state.workspaceRev, state: workspaceStatePayload(), plans: state.plans };
+  // 浏览器 keepalive 请求体上限约 64 KB，超过时浏览器会直接失败，只发普通请求
+  const canKeepalive = keepalive && JSON.stringify(payload).length <= 60_000;
   try {
     let result;
     try {
-      result = await api('/api/workspace', { method: 'PUT', body: payload, keepalive });
+      result = await api('/api/workspace', { method: 'PUT', body: payload, keepalive: canKeepalive });
     } catch (err) {
       if (err.status === 409 && err.body?.workspace) {
-        // 其他页面 / 设备先保存过：用最新的 rev 再提交一次，当前页面的内容优先
-        state.workspaceRev = err.body.workspace.rev ?? 0;
-        toast('服务器上的数据已被其他页面或设备修改，已用当前页面内容覆盖', { error: true });
-        result = await api('/api/workspace', { method: 'PUT', body: { ...payload, baseRev: state.workspaceRev }, keepalive });
+        // 其他页面 / 设备先保存过：按方案合并两边（谁更新用谁），再以服务器的最新版本号提交，
+        // 既保留本页对其它方案的修改，也不丢掉服务器上更新的方案
+        const remote = err.body.workspace;
+        const merged = mergeWorkspaces({ state: workspaceStatePayload(), plans: state.plans }, remote);
+        const mergedBody = { baseRev: remote.rev ?? 0, state: merged.state, plans: merged.plans };
+        result = await api('/api/workspace', { method: 'PUT', body: mergedBody });
+        workspaceDirty = false;
+        applyWorkspace({ version: 1, rev: result.rev, updatedAt: result.updatedAt, state: mergedBody.state, plans: mergedBody.plans });
+        await loadProducts();
+        toast('其他页面或设备刚刚保存过，已合并双方修改');
+        return;
       } else if (err.status === 503 || err.status === 404) {
         state.workspaceEnabled = false;
         setSyncStatus('local');
@@ -345,9 +417,11 @@ async function pushWorkspace({ keepalive = false } = {}) {
       } else throw err;
     }
     state.workspaceRev = result.rev;
+    workspaceUnsynced = false;
     setSyncStatus('synced');
   } catch (err) {
     setSyncStatus('offline');
+    workspaceUnsynced = true; // 还有没同步上去的修改：由定时任务重试，拉取服务器数据时也不覆盖本页
     console.warn('工作区同步失败:', err.message ?? err);
   } finally {
     workspacePushing = false;
@@ -356,6 +430,50 @@ async function pushWorkspace({ keepalive = false } = {}) {
 }
 
 const saveWorkspace = debounce(() => void pushWorkspace(), 400);
+
+/** 把服务端工作区写入浏览器本地缓存（设置、角色、方案库）。 */
+function cacheWorkspaceLocal(ws) {
+  if (!ws) return;
+  if (ws.state) {
+    try {
+      localStorage.setItem(
+        STORAGE_KEY,
+        JSON.stringify({ settings: ws.state.settings ?? {}, hubId: ws.state.hubId, products: ws.state.products ?? [], decisions: ws.state.decisions ?? {}, system: ws.state.system ?? null }),
+      );
+      if (Array.isArray(ws.state.characters)) localStorage.setItem(CHARACTERS_KEY, JSON.stringify(ws.state.characters));
+    } catch {
+      /* 本地存储不可用不影响使用服务器数据 */
+    }
+  }
+  if (ws.plans) {
+    try {
+      localStorage.setItem(PLANS_KEY, JSON.stringify(ws.plans));
+    } catch {
+      /* 同上 */
+    }
+  }
+}
+
+/** 用服务端工作区替换当前页面状态：更新本地缓存、方案库，并恢复活动方案的数据。 */
+function applyWorkspace(ws) {
+  state.workspaceRev = ws?.rev ?? 0;
+  cacheWorkspaceLocal(ws);
+  state.plans = loadPlanStore();
+  state.draftCharacters = null;
+  state.planEdit = null;
+  const savedPlan = activePlan(state.plans);
+  if (savedPlan) applyStateData(savedPlan.data);
+  else {
+    loadSettings();
+    loadCharacters();
+    // 没有活动方案：把恢复出来的设置同步到设置面板
+    form?.refresh();
+    form?.setIndices(state.settings.costIndex);
+    form?.setSystem(systemLabel(state.system));
+  }
+  const hubSelect = $('hub');
+  if (hubSelect) hubSelect.value = state.hubId;
+}
 
 /** 启动时从服务器读取工作区；有数据时覆盖浏览器缓存，沿用原来的加载逻辑。 */
 async function loadServerWorkspace() {
@@ -375,25 +493,33 @@ async function loadServerWorkspace() {
   }
   if (!ws?.rev) return false;
   state.workspaceRev = ws.rev;
-  if (ws.state) {
-    try {
-      localStorage.setItem(
-        STORAGE_KEY,
-        JSON.stringify({ settings: ws.state.settings ?? {}, hubId: ws.state.hubId, products: ws.state.products ?? [], decisions: ws.state.decisions ?? {}, system: ws.state.system ?? null }),
-      );
-      if (Array.isArray(ws.state.characters)) localStorage.setItem(CHARACTERS_KEY, JSON.stringify(ws.state.characters));
-    } catch {
-      /* 本地存储不可用不影响使用服务器数据 */
-    }
-  }
-  if (ws.plans) {
-    try {
-      localStorage.setItem(PLANS_KEY, JSON.stringify(ws.plans));
-    } catch {
-      /* 同上 */
-    }
-  }
+  cacheWorkspaceLocal(ws);
   return true;
+}
+
+let workspaceRefreshing = false;
+/**
+ * 定时 / 页面重新回到前台时拉取服务器工作区：其他页面或设备保存过（rev 变大）就加载最新数据，
+ * 让多个 IP 打开同一方案时看到一致的生产清单。本地有未提交修改（保存中、角色草稿、输入框正在编辑）时跳过。
+ */
+async function refreshWorkspaceFromServer() {
+  if (!state.workspaceEnabled || workspacePushing || workspaceDirty || workspaceUnsynced || workspaceRefreshing || settingsSavePending || state.draftCharacters || state.planEdit) return;
+  const active = document.activeElement;
+  if (active && ['INPUT', 'SELECT', 'TEXTAREA'].includes(active.tagName)) return;
+  workspaceRefreshing = true;
+  try {
+    const ws = await api('/api/workspace');
+    // 请求往返期间本页可能有新的修改、草稿或正在输入：这时不应用服务器数据，避免把它们覆盖掉
+    if (workspacePushing || workspaceDirty || workspaceUnsynced || settingsSavePending || state.draftCharacters || state.planEdit) return;
+    if (!ws?.rev || ws.rev <= state.workspaceRev) return;
+    applyWorkspace(ws);
+    toast('已同步其他页面或设备保存的最新方案');
+    await loadProducts();
+  } catch {
+    /* 拉取失败保持当前页面不变，稍后重试 */
+  } finally {
+    workspaceRefreshing = false;
+  }
 }
 
 // ---- 计算 -----------------------------------------------------------------------
@@ -409,11 +535,10 @@ function recalc() {
     filters: state.meta.industry.filters,
     decryptors: state.meta.industry.decryptors,
     priceOf: (id, side) => state.prices[id]?.[side] ?? null,
-    // 数量大时按挂单深度估计成交价；按买一价抵扣时用 5% 分位价
-    fillPriceOf: (id, side, qty) => estimateFill(state.prices[id], side, qty),
+    // 抵扣/卖出估值用 5% 分位买价，避免异常高价买单；不参考挂单量
     robustPriceOf: (id, side) => robustPrice(state.prices[id], side),
-    volumeOf: (id, side) => state.prices[id]?.[side === 'sell' ? 'sellVol' : 'buyVol'] ?? null,
     adjustedOf: (id) => state.adjusted[id] ?? null,
+    volumeOf: state.volumeInfo.loaded ? (id) => state.volumes[Number(id)] ?? null : null,
     settings: state.settings,
     decisions: state.decisions,
     characters: state.characters,
@@ -432,7 +557,17 @@ function recalc() {
     cycleDays: Number(state.settings.planCycleDays) || 0,
   });
   renderStatus(result);
-  renderSummary($('summary'), result, (id) => state.nodes[id]?.zh || state.nodes[id]?.en || `#${id}`);
+  const nameOfProduct = (id) => state.nodes[id]?.zh || state.nodes[id]?.en || `#${id}`;
+  const drawSummary = () =>
+    renderSummary($('summary'), result, nameOfProduct, {
+      productsCollapsed: state.collapsed.summaryProducts,
+      onToggleProducts: () => {
+        state.collapsed.summaryProducts = !state.collapsed.summaryProducts;
+        drawSummary();
+      },
+      avgPriceOf: (id) => state.volumes[Number(id)]?.avgPrice30 ?? null,
+    });
+  drawSummary();
   renderPlan(state, planActions());
   renderPlanBarSection();
   renderProductPicker($('product-picker'), state, planActions());
@@ -444,9 +579,12 @@ function renderStatus(result) {
   const missing = result.missing.map((id) => state.nodes[id]?.zh || state.reprocess.entries[id]?.n || `#${id}`);
   if (missing.length) notes.push(`${missing.length} 种物品在当前贸易枢纽没有市场挂单（${missing.slice(0, 6).join('、')}${missing.length > 6 ? ' 等' : ''}），对应成本未计入。`);
   if (state.priceInfo?.stale) notes.push('价格接口暂时不可用，正在使用之前缓存的价格。');
-  const nameOf = (t) => state.nodes[t.id]?.zh || state.reprocess.entries[t.id]?.n || `#${t.id}`;
-  if (result.summary.thinPurchases.length) notes.push(`${result.summary.thinPurchases.length} 种物品的采购量超过了卖单价位的挂单量（${result.summary.thinPurchases.slice(0, 4).map(nameOf).join('、')}${result.summary.thinPurchases.length > 4 ? ' 等' : ''}），实际采购价会更高。`);
-  if (result.summary.thinMarket.length) notes.push(`${result.summary.thinMarket.length} 种物品的抵扣数量超过了买单价位的挂单量（${result.summary.thinMarket.slice(0, 4).map(nameOf).join('、')}${result.summary.thinMarket.length > 4 ? ' 等' : ''}），这部分实际抵扣会低于买一价。`);
+  if (!state.volumeInfo?.loaded && state.volumeInfo?.error) notes.push(`成交量数据获取失败（${state.volumeInfo.error}），本次提炼未应用成交量约束。`);
+  const volumePlans = Object.values(result.refinePlans).filter((plan) => !plan.informational && plan.volumeConstrained !== undefined);
+  const limits = volumeLimits(state.settings);
+  if (volumePlans.some((plan) => plan.volumeStatus === 'relaxed')) notes.push(`部分提炼方案无法在 ${limits.strictDays} 天内买齐矿石，已放宽到 ${limits.maxDays} 天以内并标记。`);
+  if (volumePlans.some((plan) => (plan.purchaseCost ?? 0) > 0)) notes.push(`部分提炼方案在 ${limits.maxDays} 天成交量内买不够矿石，缺口已改为直接购买并计入外购物料，请查看提炼方案页。`);
+  if (volumePlans.some((plan) => (plan.unmet ?? []).length)) notes.push(`部分产物买不到，${limits.maxDays} 天内可买的矿石也不够提炼，这部分缺口未计入成本，请查看提炼方案页。`);
   if (Object.values(result.refinePlans).some((plan) => !plan.converged)) notes.push('提炼方案迭代未完全收敛，显示的是已找到的最佳可行方案。');
   if (result.summary.excess > 0.005) notes.push(`余料盈余 ${fmtIsk(result.summary.excess)} ISK（多生产产物 / 副产品卖出后超出成本的部分）已单独计入利润，单件成本最低显示为 0。`);
   showStatus(notes.join(' ') || null);
@@ -467,13 +605,29 @@ function renderPane() {
     renderTree($('tree-body'), currentProduct() ?? result, {
       expanded: state.expanded,
       buySide: state.settings.buySide,
+      // 矿物类产物购买时的买单价格比例：只在按买一价采购时生效
+      mineralRatio: state.settings.buySide === 'buy' ? mineralBuyRatio(state.settings) : 100,
       isPinned: (id) => state.decisions[id] != null,
       toggle: (key) => void (state.expanded.has(key) ? state.expanded.delete(key) : state.expanded.add(key), renderPane()),
       choose,
       reset: (node) => void (delete state.decisions[node.id], form.refresh(), saveSettings(), recalc()),
     });
   } else if (state.tab === 'raw') renderRaw($('pane-raw'), result);
-  else if (state.tab === 'refine') {
+  else if (state.tab === 'intermediates') renderIntermediates($('pane-intermediates'), result);
+  else if (state.tab === 'planetary') {
+    renderPlanetary($('pane-planetary'), result, state, {
+      setPlanetaryDays: (days) => {
+        state.planetaryDays = Math.max(1, Math.min(365, Math.round(Number(days)) || 1));
+        state.planetaryPlanets = null; // 点天数按钮回到按天数排产
+        renderPane();
+      },
+      setPlanetaryPlanets: (planets) => {
+        const n = Math.floor(Number(planets));
+        state.planetaryPlanets = planets == null || !Number.isFinite(n) || n <= 0 ? null : Math.min(9999, n);
+        renderPane();
+      },
+    });
+  } else if (state.tab === 'refine') {
     renderRefine($('pane-refine'), result, state, {
       setRefineSource,
       pinOre: (materialId, srcId) => void (srcId == null ? delete state.settings.oreChoice[materialId] : (state.settings.oreChoice[materialId] = srcId), saveSettings(), recalc()),
@@ -545,7 +699,18 @@ function showProduct(id, jump = false) {
 }
 
 function planActions() {
-  return { add: (id) => void addProduct(id), setQty: setProductQty, remove: removeProduct, show: showProduct, clear: clearProducts };
+  return {
+    add: (id) => void addProduct(id),
+    setQty: setProductQty,
+    remove: removeProduct,
+    show: showProduct,
+    clear: clearProducts,
+    move: moveProduct,
+    toggleCollapse: () => {
+      state.collapsed.plan = !state.collapsed.plan;
+      renderPlan(state, planActions());
+    },
+  };
 }
 
 // ---- 方案管理（本地存储，见 plans.js） ------------------------------------------------
@@ -556,7 +721,18 @@ function defaultExpanded() {
 const systemLabel = (system) => (system ? (system.zh && system.zh !== system.en ? `${system.zh} ${system.en}` : system.en) : '');
 
 function renderPlanBarSection() {
+  // 正在“另存为 / 重命名”输入框里打字时，重算重绘不要把焦点和光标位置丢掉
+  const active = document.activeElement;
+  const editingName = active?.id === 'plan-name-input';
+  const caret = editingName ? active.selectionStart : null;
   renderPlanBar($('plan-bar'), state, planBarActions());
+  if (editingName) {
+    const input = $('plan-name-input');
+    if (input) {
+      input.focus();
+      if (caret != null) input.setSelectionRange(caret, caret);
+    }
+  }
   updateSyncBadge();
 }
 
@@ -573,7 +749,70 @@ function planBarActions() {
       state.planEdit = null;
       renderPlanBarSection();
     },
+    openHistory: () => void togglePlanHistory(),
+    closeHistory: () => {
+      state.planHistory.open = false;
+      renderPlanBarSection();
+    },
+    restoreHistoryPlan: (historyId, planId) => void restoreHistoryPlan(historyId, planId),
+    restoreHistoryWorkspace: (historyId) => void restoreHistoryWorkspace(historyId),
   };
+}
+
+/** 打开 / 关闭历史快照面板；打开时读取服务端历史列表。 */
+async function togglePlanHistory() {
+  const hist = state.planHistory;
+  if (hist.open) {
+    hist.open = false;
+    renderPlanBarSection();
+    return;
+  }
+  hist.open = true;
+  hist.loading = true;
+  hist.error = null;
+  renderPlanBarSection();
+  try {
+    const res = await api('/api/workspace/history');
+    hist.items = res.items ?? [];
+  } catch (err) {
+    hist.error = err.message;
+  } finally {
+    hist.loading = false;
+    renderPlanBarSection();
+  }
+}
+
+/** 把某份历史快照里的一个方案恢复成新方案（不改动现有方案）。 */
+async function restoreHistoryPlan(historyId, planId) {
+  try {
+    const snapshot = await api(`/api/workspace/history?id=${encodeURIComponent(historyId)}`);
+    const source = (snapshot?.plans?.plans ?? []).find((p) => p.id === planId);
+    if (!source) throw new Error('该历史版本里没有这个方案');
+    persistNow();
+    state.plans = createPlan(state.plans, `${source.name}（历史）`, source.data);
+    storePlans();
+    state.planHistory.open = false;
+    const plan = activePlan(state.plans);
+    applyStateData(plan.data);
+    await loadProducts();
+    toast(`已从历史版本恢复为新方案「${plan.name}」`);
+  } catch (err) {
+    toast(`恢复失败：${err.message}`, { error: true });
+  }
+}
+
+/** 用某份历史快照整体覆盖当前工作区（服务端会先把当前版本另存一份快照）。 */
+async function restoreHistoryWorkspace(historyId) {
+  if (!window.confirm('确定用这份历史版本整体覆盖当前工作区吗？当前版本会先自动保存一份历史快照。')) return;
+  try {
+    const saved = await api('/api/workspace/restore', { method: 'POST', body: { id: historyId } });
+    state.planHistory.open = false;
+    applyWorkspace(saved);
+    await loadProducts();
+    toast('已恢复历史版本');
+  } catch (err) {
+    toast(`恢复失败：${err.message}`, { error: true });
+  }
 }
 
 /** 把一份方案数据写入页面状态（不取价、不计算；调用方随后调用 loadProducts）。 */
@@ -770,7 +1009,7 @@ async function addSurplusProduct(item) {
 }
 
 // ---- 标签页与地址栏 -----------------------------------------------------------------
-const TAB_NAMES = ['tree', 'raw', 'refine', 'cost', 'schedule'];
+const TAB_NAMES = ['tree', 'raw', 'intermediates', 'planetary', 'refine', 'cost', 'schedule'];
 const MODES = ['buy', 'make', 'auto'];
 
 function showTab(name) {
@@ -826,7 +1065,10 @@ function mergeNodes() {
 }
 
 /** 把清单里还没有子图的成品补齐，然后取价、计算。 */
+/** 加载请求的序号：前一次加载还没完成又发起了新的（切换方案 / 枢纽、增删成品）时，旧请求的结果不再使用 */
+let loadSeq = 0;
 async function loadProducts(refresh = false) {
+  const seq = ++loadSeq;
   try {
     await withLoading(async () => {
       for (const p of state.products) await ensureGraph(p.id);
@@ -839,10 +1081,15 @@ async function loadProducts(refresh = false) {
         const missingIds = allIds.filter((id) => state.prices[id] == null);
         if (missingIds.length) await fetchPrices(missingIds, false, { merge: true });
       }
+      // 成交历史按天缓存：服务端只在 ESI 发布了新的一天时才重拉，这里不需要跟着刷新行情
+      await fetchVolumes();
       await fetchIndices(false);
+      if (seq !== loadSeq) return;
       recalc();
     });
-    $('search').value = nameOf(state.currentProductId);
+    if (seq !== loadSeq) return;
+    // 正在输入下一个成品时不要冲掉搜索框里的文字
+    if (document.activeElement !== $('search')) $('search').value = nameOf(state.currentProductId);
     renderDataNote();
     writeHash();
   } catch (err) {
@@ -867,6 +1114,22 @@ function setProductQty(id, qty) {
   const product = state.products.find((p) => p.id === id);
   if (!product || !(qty >= 1)) return;
   product.qty = qty;
+  saveSettings();
+  writeHash();
+  recalc();
+}
+
+/** 拖拽调整生产清单顺序：把 id 移到 targetId 前面（before）或后面（after）。 */
+function moveProduct(id, targetId, position) {
+  if (id === targetId) return;
+  const from = state.products.findIndex((p) => p.id === id);
+  if (from < 0) return;
+  const next = state.products.slice();
+  const [item] = next.splice(from, 1);
+  const targetIndex = next.findIndex((p) => p.id === targetId);
+  if (targetIndex < 0) return;
+  next.splice(position === 'after' ? targetIndex + 1 : targetIndex, 0, item);
+  state.products = next;
   saveSettings();
   writeHash();
   recalc();
@@ -910,6 +1173,7 @@ async function refreshPrices() {
   try {
     await withLoading(async () => {
       await fetchPrices(priceIds(), true);
+      await fetchVolumes({ check: true });
       await fetchIndices(true);
     });
     recalc();
@@ -1152,12 +1416,16 @@ async function boot() {
     loadSettings();
     loadCharacters();
   }
-  // 地址栏里的 #p=成品x数量&tab=标签页&mode=模式：刷新后保持原来的视图，也方便把某个计算发给别人
+  // 地址栏里的 #p=成品x数量&tab=标签页&mode=模式：没有活动方案时（未保存的方案 / 首次打开）沿用地址栏的清单与模式；
+  // 有已保存的活动方案时以方案为准，不用旧链接里的 #p / mode 覆盖，避免把旧清单随任何一次保存写进方案并覆盖其他设备
   const initial = readHash();
-  if (initial.products.length) state.products = initial.products;
+  if (!savedPlan) {
+    if (initial.products.length) state.products = initial.products;
+    if (MODES.includes(initial.mode)) state.settings.mode = initial.mode;
+  }
   if (!state.products.length) state.products = [{ id: DEFAULT_PRODUCT, qty: 1 }];
-  state.currentProductId = initial.view ?? (state.products.some((p) => p.id === state.currentProductId) ? state.currentProductId : state.products[0].id);
-  if (MODES.includes(initial.mode)) state.settings.mode = initial.mode;
+  const viewId = initial.view && state.products.some((p) => p.id === initial.view) ? initial.view : null;
+  state.currentProductId = viewId ?? (state.products.some((p) => p.id === state.currentProductId) ? state.currentProductId : state.products[0].id);
   if (!hadServerData && state.workspaceEnabled) void pushWorkspace();
 
   const hubSelect = $('hub');
@@ -1171,6 +1439,7 @@ async function boot() {
     try {
       await withLoading(async () => {
         await fetchPrices(priceIds(), false);
+        await fetchVolumes();
         await fetchIndices(false);
       });
       recalc();
@@ -1192,12 +1461,19 @@ async function boot() {
       const id = state.currentProductId;
       if (!id) return;
       const decision = { ...(state.decisions[id] ?? {}) };
+      // ME 0～10、TE 0～20：留空或不是数字就清除覆盖
+      const bounded = (value, max) => {
+        const n = Math.round(Number(value));
+        return value == null || value === '' || !Number.isFinite(n) ? null : Math.max(0, Math.min(max, n));
+      };
       for (const [key, value] of Object.entries(patch)) {
-        if (value == null) delete decision[key];
-        else decision[key] = value;
+        const clean = key === 'me' ? bounded(value, 10) : key === 'te' ? bounded(value, 20) : value;
+        if (clean == null) delete decision[key];
+        else decision[key] = clean;
       }
       if (Object.keys(decision).length) state.decisions[id] = decision;
       else delete state.decisions[id];
+      saveSettings(); // 蓝图 ME / TE 覆盖要保存进当前方案，刷新或切换方案后不丢
       recalc();
     },
     currentDecision: () => (state.currentProductId ? state.decisions[state.currentProductId] : null),
@@ -1239,6 +1515,8 @@ async function boot() {
   $('settings-toggle').addEventListener('click', () => {
     const open = $('settings').classList.toggle('is-open');
     $('settings-toggle').setAttribute('aria-expanded', open ? 'true' : 'false');
+    // 手机端设置面板在页面较下方，展开后滚动到面板位置，避免看起来没反应
+    if (open && window.matchMedia?.('(max-width: 640px)').matches) $('settings')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
   });
 
   const search = $('search');
@@ -1261,8 +1539,22 @@ async function boot() {
   state.expanded = new Set(['r', ...'0123456789'.split('')]); // 默认展开到第二层
   // 关闭 / 刷新页面时把还没发出去的改动尽快送出去
   window.addEventListener('pagehide', () => {
-    if (state.workspaceEnabled && workspaceDirty) void pushWorkspace({ keepalive: true });
+    if (!state.workspaceEnabled) return;
+    // 防抖还没到点的修改先落盘（它会同时排队上传），再尽量把排队的上传发出去
+    if (settingsSavePending) persistNow();
+    if (workspaceDirty) void pushWorkspace({ keepalive: true });
   });
+  // 定时 / 回到前台时检查服务器工作区版本，跟随其他页面或设备的修改；
+  // 上次上传失败（离线）时在这里重试
+  const syncTick = () => {
+    void refreshWorkspaceFromServer();
+    if (state.workspaceEnabled && workspaceUnsynced && !workspacePushing) void pushWorkspace();
+  };
+  setInterval(syncTick, 10_000);
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible') void refreshWorkspaceFromServer();
+  });
+  window.addEventListener('focus', () => void refreshWorkspaceFromServer());
   await loadProducts();
 }
 

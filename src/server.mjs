@@ -9,7 +9,7 @@
 import { spawn } from 'node:child_process';
 import { appendFileSync, existsSync, readFileSync, statSync } from 'node:fs';
 import { createServer } from 'node:http';
-import { dirname, extname, join, normalize, resolve } from 'node:path';
+import { dirname, extname, join, normalize, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { importSde } from '../tools/import-sde.mjs';
 import { HotProductsService } from './hot.mjs';
@@ -152,9 +152,16 @@ function readJsonBody(req, maxBytes = MAX_JSON_BODY_BYTES) {
 }
 
 function serveStatic(res, pathname) {
-  const relative = pathname === '/' ? 'index.html' : decodeURIComponent(pathname).replace(/^[/\\]+/, '');
+  let decoded;
+  try {
+    decoded = decodeURIComponent(pathname);
+  } catch {
+    throw new HttpError(400, 'URL 编码无效');
+  }
+  const relative = pathname === '/' ? 'index.html' : decoded.replace(/^[/\\]+/, '');
   const file = normalize(join(WEB_DIR, relative));
-  if (!file.startsWith(WEB_DIR) || !existsSync(file) || !statSync(file).isFile()) throw new HttpError(404, '找不到该文件');
+  // 必须在 web 目录之内（按目录边界判断，不能只看字符串前缀，否则同前缀的兄弟目录 web-xxx 也能被读到）
+  if (!(file === WEB_DIR || file.startsWith(WEB_DIR + sep)) || !existsSync(file) || !statSync(file).isFile()) throw new HttpError(404, '找不到该文件');
   res.writeHead(200, { 'Content-Type': MIME[extname(file)] ?? 'application/octet-stream', 'Cache-Control': 'no-cache' });
   res.end(readFileSync(file));
 }
@@ -242,6 +249,14 @@ export function createHandler({ sde, market, hot = null, hubs = HUBS, runImport 
         missing: prices.missing,
         adjusted: adjustedOut,
       });
+    } else if (routeKey === 'GET /api/volumes') {
+      const hub = hubById.get(url.searchParams.get('hub')) ?? hubs[0];
+      const ids = intList(url.searchParams.get('ids'), 'ids');
+      const refresh = url.searchParams.get('refresh') === '1';
+      // check=1：跳过探测缓存，立即探测 ESI 是否发布了新的一天（成交历史按天缓存，平时不请求）
+      const check = url.searchParams.get('check') === '1';
+      const result = await market.volumes(hub, ids, { refresh, check });
+      sendJson(res, 200, result);
     } else if (routeKey === 'GET /api/systems') {
       sendJson(res, 200, sde.searchSystems((url.searchParams.get('q') ?? '').slice(0, 80)));
     } else if (routeKey === 'GET /api/low-index') {
@@ -278,6 +293,29 @@ export function createHandler({ sde, market, hot = null, hubs = HUBS, runImport 
         return;
       }
       sendJson(res, 202, { started: true, sync });
+    } else if (routeKey === 'GET /api/workspace/history') {
+      if (!workspace) throw new HttpError(503, '工作区存储未启用');
+      const id = url.searchParams.get('id');
+      if (id != null) {
+        try {
+          sendJson(res, 200, workspace.readHistory(id));
+        } catch (err) {
+          if (err instanceof WorkspaceValidationError) throw new HttpError(id ? 404 : 400, err.message);
+          throw err;
+        }
+      } else {
+        sendJson(res, 200, { items: workspace.history() });
+      }
+    } else if (routeKey === 'POST /api/workspace/restore') {
+      if (!workspace) throw new HttpError(503, '工作区存储未启用');
+      const body = await readJsonBody(req);
+      if (!body || typeof body !== 'object' || typeof body.id !== 'string' || !body.id) throw new HttpError(400, '缺少历史版本 id');
+      try {
+        sendJson(res, 200, workspace.restore(body.id));
+      } catch (err) {
+        if (err instanceof WorkspaceValidationError) throw new HttpError(404, err.message);
+        throw err;
+      }
     } else if (routeKey === 'GET /api/workspace') {
       if (!workspace) throw new HttpError(503, '工作区存储未启用');
       sendJson(res, 200, workspace.read());

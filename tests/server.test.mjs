@@ -115,8 +115,8 @@ test('工艺子图、物品信息、星系搜索', { skip: skipReason }, async (
   assert.equal(product.status, 200);
   assert.equal(product.json.product, 2456);
   assert.ok(product.json.nodes[2456].recipes[0].inv, 'T2 蓝图应带有发明信息');
-  assert.equal(product.json.reprocess.entries[1230].b, 100);
-  assert.equal(product.json.reprocess.sources[34].includes(1230), true);
+  assert.equal(product.json.reprocess.entries[62516].b, 100);
+  assert.equal(product.json.reprocess.sources[34].includes(62516), true);
   assert.equal((await request(handle, 'GET', '/api/product')).status, 400);
   assert.equal((await request(handle, 'GET', '/api/product?id=abc')).status, 400);
   assert.equal((await request(handle, 'GET', '/api/product?id=34')).status, 404, '矿物没有生产配方');
@@ -156,6 +156,39 @@ test('价格与成本指数接口', { skip: skipReason }, async () => {
   assert.deepEqual(index.json.indices, { manufacturing: 0.1, reaction: 0.01, invention: 0.02, copying: 0.03 });
   assert.equal((await request(handle, 'GET', '/api/cost-index?system=1')).status, 404);
   assert.equal((await request(handle, 'GET', '/api/cost-index')).status, 400);
+});
+
+test('成交量接口：返回 7/30 日均成交量并透传 refresh / check，参数校验', { skip: skipReason }, async () => {
+  const { handle, market } = setup();
+  const calls = [];
+  market.volumes = async (hub, ids, options) => {
+    calls.push({ hub: hub.id, ids, refresh: options.refresh, check: options.check });
+    return {
+      volumes: Object.fromEntries(ids.map((id) => [id, { avg7: 10, avg30: 20, lastDate: '2026-12-30', days: Array(30).fill(20), windowEnd: '2026-12-30', stale: false }])),
+      asOf: '2026-12-30',
+      missing: [],
+      stale: false,
+    };
+  };
+  const res = await request(handle, 'GET', '/api/volumes?hub=jita&ids=62516,62517,62516');
+  assert.equal(res.status, 200);
+  assert.deepEqual(Object.keys(res.json.volumes).map(Number).sort((a, b) => a - b), [62516, 62517]);
+  assert.equal(res.json.volumes[62516].avg7, 10);
+  assert.equal(res.json.volumes[62516].days.length, 30);
+  assert.equal(res.json.asOf, '2026-12-30');
+  assert.equal(calls[0].refresh, false);
+  assert.equal(calls[0].check, false);
+  assert.equal(calls[0].hub, 'jita');
+  await request(handle, 'GET', '/api/volumes?hub=hek&ids=62516&refresh=1');
+  assert.equal(calls.at(-1).hub, 'hek');
+  assert.equal(calls.at(-1).refresh, true);
+  assert.equal(calls.at(-1).check, false);
+  await request(handle, 'GET', '/api/volumes?hub=jita&ids=62516&check=1');
+  assert.equal(calls.at(-1).refresh, false);
+  assert.equal(calls.at(-1).check, true);
+  assert.equal((await request(handle, 'GET', '/api/volumes?ids=62516')).json.volumes[62516].avg30, 20);
+  assert.equal((await request(handle, 'GET', '/api/volumes?hub=jita&ids=abc')).status, 400);
+  assert.equal((await request(handle, 'GET', '/api/volumes?hub=jita')).status, 400);
 });
 
 test('低成本指数星系：按指定活动的成本指数从低到高，默认只看高安', { skip: skipReason }, async () => {

@@ -45,7 +45,13 @@ export function normalizeProducts(value) {
   return out;
 }
 
-/** 逐行的获取方式选择：只保留带 kind 的对象项，并只留 kind / recipe / src 三个已知字段。 */
+/** 蓝图 ME / TE 覆盖的取值范围（整数百分比）。 */
+export const DECISION_LIMITS = { me: 10, te: 20 };
+
+/**
+ * 逐行的获取方式选择：只保留带 kind 的对象项，并只留 kind / recipe / src 三个已知字段；
+ * 另外保留当前成品蓝图的 ME / TE 覆盖（me 0～10、te 0～20 的整数，越界的截到边界）。
+ */
 export function normalizeDecisions(value) {
   const out = {};
   if (!isObject(value)) return out;
@@ -57,6 +63,11 @@ export function normalizeDecisions(value) {
     if (recipe) clean.recipe = recipe;
     const src = positiveInt(decision.src);
     if (src) clean.src = src;
+    for (const field of Object.keys(DECISION_LIMITS)) {
+      const n = Math.round(Number(decision[field]));
+      if (decision[field] == null || decision[field] === '' || !Number.isFinite(n)) continue;
+      clean[field] = Math.max(0, Math.min(DECISION_LIMITS[field], n));
+    }
     if (Object.keys(clean).length) out[key] = clean;
   }
   return out;
@@ -163,6 +174,54 @@ export function deletePlan(store, id) {
 export function selectPlan(store, id) {
   const activeId = (store?.plans ?? []).some((p) => p.id === id) ? id : null;
   return { ...store, activeId };
+}
+
+/**
+ * 合并两份工作区（本地待保存的 local 与服务器最新的 remote）：方案按 id 逐个比较 updatedAt，谁新用谁；
+ * 只在一边存在的方案保留；活动方案优先保留本地选中的，state 跟随所选活动方案的来源。
+ * 用于保存冲突（409）时保留本页对其他方案的修改，同时不丢掉服务器上更新的方案。
+ * @param {{state:object|null, plans:object}} local
+ * @param {{state:object|null, plans:object}} remote
+ */
+export function mergeWorkspaces(local, remote) {
+  const localStore = local?.plans ?? emptyStore();
+  const remoteStore = remote?.plans ?? emptyStore();
+  const localPlans = new Map((localStore.plans ?? []).map((p) => [p.id, p]));
+  const remotePlans = new Map((remoteStore.plans ?? []).map((p) => [p.id, p]));
+  const plans = [];
+  const source = new Map();
+  for (const id of new Set([...localPlans.keys(), ...remotePlans.keys()])) {
+    const lp = localPlans.get(id);
+    const rp = remotePlans.get(id);
+    if (lp && rp) {
+      if ((Number(lp.updatedAt) || 0) >= (Number(rp.updatedAt) || 0)) {
+        plans.push(lp);
+        source.set(id, 'local');
+      } else {
+        plans.push(rp);
+        source.set(id, 'remote');
+      }
+    } else if (lp) {
+      plans.push(lp);
+      source.set(id, 'local');
+    } else {
+      plans.push(rp);
+      source.set(id, 'remote');
+    }
+  }
+  let activeId = null;
+  if (localStore.activeId && source.has(localStore.activeId)) activeId = localStore.activeId;
+  else if (remoteStore.activeId && source.has(remoteStore.activeId)) activeId = remoteStore.activeId;
+  const stateFromLocal = !activeId || source.get(activeId) === 'local';
+  const state = stateFromLocal ? (local?.state ?? remote?.state ?? null) : (remote?.state ?? local?.state ?? null);
+  return {
+    state,
+    plans: {
+      version: localStore.version ?? remoteStore.version ?? 1,
+      activeId,
+      plans,
+    },
+  };
 }
 
 // ---- 导入导出 ------------------------------------------------------------------------

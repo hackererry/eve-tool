@@ -15,7 +15,7 @@
  *
  * 这是近似算法，不保证最优；角色是否做得了某个任务看技能是否达到要求，做得快慢看各自的时间加成。
  */
-import { characterLevel, characterMeets, characterSlots, jobTimeMultiplier, normalizeCharacter, splitRuns } from './rules.js';
+import { characterAllowsStage, characterLevel, characterMeets, characterSlots, jobTimeMultiplier, normalizeCharacter, splitRuns } from './rules.js';
 
 const POOLS = ['manufacturing', 'reaction', 'science'];
 const POOL_OF = { manufacturing: 'manufacturing', reaction: 'reaction', copying: 'science', invention: 'science' };
@@ -146,7 +146,7 @@ function buildOptions(tasks, chars, itemTimeSkills) {
     const pool = POOL_OF[t.activity] ?? 'manufacturing';
     const list = [];
     for (const c of chars) {
-      if (!c.slots[pool] || !characterMeets(c.char, t.skills ?? [])) continue;
+      if (!c.slots[pool] || !characterMeets(c.char, t.skills ?? []) || !characterAllowsStage(c.char, t.stage)) continue;
       const levels = (t.skills ?? []).map(([id, level]) => [id, characterLevel(c.char, id)]);
       list.push({ c, pool, perRun: t.baseTime * jobTimeMultiplier(c.char.skills, t.activity, levels, itemTimeSkills) });
     }
@@ -195,7 +195,7 @@ function scheduleCore(tasks, characters, itemTimeSkills, { allowSplit, cycleDays
     const pool = POOL_OF[t.activity] ?? 'manufacturing';
     const list = [];
     for (const c of chars) {
-      if (!c.slots[pool] || !characterMeets(c.char, t.skills ?? [])) continue;
+      if (!c.slots[pool] || !characterMeets(c.char, t.skills ?? []) || !characterAllowsStage(c.char, t.stage)) continue;
       const levels = (t.skills ?? []).map(([id, level]) => [id, characterLevel(c.char, id)]);
       list.push({ c, pool, perRun: t.baseTime * jobTimeMultiplier(c.char.skills, t.activity, levels, itemTimeSkills) });
     }
@@ -229,10 +229,30 @@ function scheduleCore(tasks, characters, itemTimeSkills, { allowSplit, cycleDays
   const unscheduled = [];
   let totalWork = 0;
 
+  // 没有角色能做的工序（技能 / 阶段不满足），它的下游同样做不了：传递地找出来，一并列为未排，
+  // 否则下游会按“上游在 0 时刻完成”排进去，完成用时和每小时利润都被高估
+  const blockedBy = new Map(); // 任务 key -> 卡住的直接前置
+  const impossible = new Set([...options].filter(([, list]) => !list.length).map(([key]) => key));
+  for (let changed = true; changed; ) {
+    changed = false;
+    for (const t of tasks) {
+      if (impossible.has(t.key) || blockedBy.has(t.key)) continue;
+      const blockers = (t.needs ?? []).filter((key) => impossible.has(key) || blockedBy.has(key));
+      if (blockers.length) {
+        blockedBy.set(t.key, blockers);
+        changed = true;
+      }
+    }
+  }
+
   for (const t of ordered) {
     const opts = options.get(t.key);
     if (!opts.length) {
-      unscheduled.push(t);
+      unscheduled.push({ ...t, unscheduledReason: 'unassigned' });
+      continue;
+    }
+    if (blockedBy.has(t.key)) {
+      unscheduled.push({ ...t, unscheduledReason: 'prerequisite', blockedBy: blockedBy.get(t.key) });
       continue;
     }
     const ready = Math.max(0, ...t.needs.map((key) => done.get(key) ?? 0));

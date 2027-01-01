@@ -1,6 +1,6 @@
 /** 「任务安排」标签页：角色及其技能、按角色能力算出的整体收益、时间轴、每个角色的任务清单。 */
 import { fmtDuration, fmtIsk, fmtQty, h } from './format.js';
-import { CHARACTER_SKILLS, applySkillPrerequisites, characterSlots, defaultCharacter } from './rules.js';
+import { CHARACTER_SKILLS, TASK_STAGES, TASK_STAGE_KEYS, applySkillPrerequisites, characterSlots, defaultCharacter } from './rules.js';
 import { setContent, withTip } from './view.js';
 
 /** 任务类型 -> [名称, 样式类]。制造、反应、科学各用一种颜色，靠图例和提示区分。 */
@@ -50,11 +50,26 @@ function characterCard(char, index, characters, setCharacters) {
     return h('label', { class: `char-skill${locked ? ' is-locked' : ''}`, title }, h('span', null, s.label), select);
   });
   const slots = characterSlots(char);
+  const stages = Array.isArray(char.stages) ? char.stages : TASK_STAGE_KEYS;
+  const stageChecks = TASK_STAGES.map((stage) => {
+    const input = h('input', {
+      type: 'checkbox',
+      checked: stages.includes(stage.key) ? true : null,
+      onchange: () => {
+        const next = new Set(stages);
+        if (input.checked) next.add(stage.key);
+        else next.delete(stage.key);
+        update({ stages: TASK_STAGE_KEYS.filter((key) => next.has(key)) });
+      },
+    });
+    return h('label', { class: 'check', title: stage.hint }, input, stage.label);
+  });
   return h(
     'div',
     { class: 'char-card' },
     h('div', { class: 'char-head' }, nameInput, h('span', { class: 'muted' }, POOLS.map(([key, label]) => `${label}槽 ${slots[key]}`).join(' · '))),
     h('div', { class: 'char-skills' }, ...skills),
+    h('div', { class: 'char-stages', 'aria-label': '负责阶段' }, h('span', { class: 'muted' }, '负责阶段（未勾选的阶段不会派给该角色）'), ...stageChecks),
     h('div', { class: 'char-actions' },
       h('button', { type: 'button', class: 'btn btn-sm', onclick: () => update({ skills: applySkillPrerequisites(Object.fromEntries(CHARACTER_SKILLS.map((s) => [s.key, 5]))) }) }, '全部 5 级'),
       h('button', { type: 'button', class: 'btn btn-sm', onclick: () => update({ skills: Object.fromEntries(CHARACTER_SKILLS.map((s) => [s.key, 0])) }) }, '全部 0 级'),
@@ -248,6 +263,17 @@ function taskList(stat, schedule, cycleSeconds) {
   );
 }
 
+/** 没排进安排的工序说明：区分“没有角色能做”和“上游没人做、所以做不了”。 */
+function stalledMessage(stalled) {
+  const direct = stalled.filter((t) => t.unscheduledReason !== 'prerequisite');
+  const downstream = stalled.filter((t) => t.unscheduledReason === 'prerequisite');
+  const list = (items) => `${items.slice(0, 5).map((t) => t.zh || t.en).join('、')}${items.length > 5 ? ' 等' : ''}`;
+  const parts = [];
+  if (direct.length) parts.push(`${direct.length} 道工序没有角色能满足技能或阶段要求：${list(direct)}。补上相应技能，或调整角色负责的阶段即可。`);
+  if (downstream.length) parts.push(`另有 ${downstream.length} 道工序因为上游没人做而无法安排：${list(downstream)}。`);
+  return `${parts.join('')}这些都未计入完成用时，完成用时与每小时利润偏乐观。`;
+}
+
 /** 草稿提示与确认 / 放弃按钮。 */
 function makeApplyBar({ draftDirty, applyCharacters, discardCharacters }) {
   return h(
@@ -295,6 +321,7 @@ export function renderSchedule(container, { result, schedule, characters, draftD
   const s = result.summary;
   const hours = schedule.makespan / 3600;
   const stalled = schedule.unscheduled;
+  const optimisticNote = stalled.length ? '（未含未排工序，偏乐观）' : '';
   const splitJobs = !!result.settings?.splitJobs;
   const cycleDays = Number(result.settings?.planCycleDays) || 0;
   const cycleSeconds = cycleDays * 86400;
@@ -348,18 +375,18 @@ export function renderSchedule(container, { result, schedule, characters, draftD
       'div',
       { class: 'summary' },
       h('div', { class: 'tile tile-hero' }, h('div', { class: 'tile-label' }, '全部任务并行完成用时'), h('div', { class: 'tile-value' }, schedule.scheduled.length ? fmtDuration(schedule.makespan) : '—'), h('div', { class: 'tile-note' }, '按下面各角色的任务槽与技能安排')),
-      h('div', { class: 'tile' }, h('div', { class: 'tile-label' }, '整体每小时利润'), h('div', { class: 'tile-value' }, hours > 0 ? fmtIsk(s.profit / hours) : '—'), h('div', { class: 'tile-note' }, '这批成品的总利润 ÷ 并行完成用时')),
-      h('div', { class: 'tile' }, h('div', { class: 'tile-label' }, '每日利润（连续生产）'), h('div', { class: 'tile-value' }, hours > 0 ? fmtIsk((s.profit * 24) / hours) : '—'), h('div', { class: 'tile-note' }, '同样的安排一批接一批地做')),
+      h('div', { class: 'tile' }, h('div', { class: 'tile-label' }, '整体每小时利润'), h('div', { class: 'tile-value' }, hours > 0 ? fmtIsk(s.profit / hours) : '—'), h('div', { class: 'tile-note' }, `这批成品的总利润 ÷ 并行完成用时${optimisticNote}`)),
+      h('div', { class: 'tile' }, h('div', { class: 'tile-label' }, '每日利润（连续生产）'), h('div', { class: 'tile-value' }, hours > 0 ? fmtIsk((s.profit * 24) / hours) : '—'), h('div', { class: 'tile-note' }, `同样的安排一批接一批地做${optimisticNote}`)),
       h('div', { class: 'tile' }, h('div', { class: 'tile-label' }, '单线串行用时'), h('div', { class: 'tile-value' }, fmtDuration(schedule.totalWork)), h('div', { class: 'tile-note' }, `并行后快 ${(schedule.totalWork / Math.max(schedule.makespan, 1)).toFixed(1)} 倍`)),
     ),
     stalled.length
-      ? h('div', { class: 'status-line' }, `${stalled.length} 道工序没有角色能满足技能要求，没有排进安排（未计入完成用时）：${stalled.slice(0, 5).map((t) => t.zh || t.en).join('、')}${stalled.length > 5 ? ' 等' : ''}。在下面的角色里补上相应技能即可。`)
+      ? h('div', { class: 'status-line' }, stalledMessage(stalled))
       : null,
     splitControl,
     cycleControl,
     applyBar,
     h('section', { class: 'group' },
-      h('h3', null, '角色', h('span', { class: 'muted' }, '任务槽由“大规模生产 / 反应 / 实验室运作”几项技能决定；做得快慢和能否执行某道工序看其它技能')),
+      h('h3', null, '角色', h('span', { class: 'muted' }, '任务槽由“大规模生产 / 反应 / 实验室运作”几项技能决定；做得快慢和能否执行某道工序看其它技能；每个角色可勾选负责的制造阶段，未勾选的阶段不会派给该角色')),
       makeCharacterEditor({ characters, setCharacters }),
     ),
     h('section', { class: 'group' },

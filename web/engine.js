@@ -32,6 +32,7 @@ import {
   jobFee,
   materialQuantity,
   mergeSettings,
+  mineralBuyRatio,
   neutralMultipliers,
   reprocessingYield,
   rigBonuses,
@@ -48,8 +49,17 @@ const MAX_PASSES = 8;
 const UNIT_TOLERANCE = 0.002;
 const PI_TIERS = ['pi4', 'pi3', 'pi2', 'pi1'];
 
-/** 汇总选中的工艺树里自产的行星开发产物（一级～四级），供原材料汇总与成本构成展示。 */
-function summarizePlanetary(roots) {
+/** 行星产物（一级～四级）与行星原料（P0）都属于行星材料，成品配方直接使用时按这些类别识别。 */
+const DIRECT_PI_CLASSES = [...PI_TIERS, 'pi0'];
+
+/**
+ * 汇总选中的工艺树里的行星开发内容，供「行星产物」页展示：
+ *  - tiers：自产的一级～四级行星产物（四级→一级），含数量、周期、成本，以及产线排布需要的单周期耗时、
+ *    每周期产量、设施类型、设施工时和上下游设施配比；
+ *  - direct：成品配方直接消耗的行星材料（按物品合并，标出用在哪些成品上）；
+ *  - p0：自产一级行星产物所需的行星原料（P0）。
+ */
+function summarizePlanetary(roots, nodes) {
   const byId = new Map();
   for (const root of roots) {
     walkPost(root, (n) => {
@@ -62,11 +72,66 @@ function summarizePlanetary(roots) {
       byId.set(n.id, entry);
     });
   }
+
+  const round4 = (value) => Math.round(value * 1e4) / 1e4;
+  const piRecipeOf = (id) => nodes[id]?.recipes?.find((r) => r.k === 'pi') ?? null;
+  /**
+   * 每 1 座生产某种行星产物的设施满负荷连续生产时，需要搭配多少座各级上游设施、消耗多少 P0（每小时）。
+   * 设施自身所在层级计 1（例如 1 座 P2 设施：pi2 = 1，pi1 = 2）。
+   */
+  const ratioCache = new Map();
+  const ratioOf = (id) => {
+    if (ratioCache.has(id)) return ratioCache.get(id);
+    const recipe = piRecipeOf(id);
+    const cls = nodes[id]?.cls;
+    if (!recipe || !PI_TIERS.includes(cls) || !(recipe.time > 0)) return null;
+    const capacityPerHour = recipe.out > 0 ? (recipe.out * 3600) / recipe.time : 0;
+    const ratio = { pi1: 0, pi2: 0, pi3: 0, pi4: 0, p0PerHour: 0, capacityPerHour };
+    ratio[cls] = 1;
+    ratioCache.set(id, ratio); // PI 配方没有环；先登记，异常数据也不会无限递归
+    for (const [matId, qty] of recipe.mats ?? []) {
+      const perHour = qty * (3600 / recipe.time);
+      const matCls = nodes[matId]?.cls;
+      if (matCls === 'pi0') {
+        ratio.p0PerHour += perHour;
+        continue;
+      }
+      if (!PI_TIERS.includes(matCls)) continue;
+      const upstream = ratioOf(matId);
+      if (!upstream || !(upstream.capacityPerHour > 0)) continue;
+      const facilities = perHour / upstream.capacityPerHour;
+      for (const key of PI_TIERS) ratio[key] += facilities * upstream[key];
+      ratio.p0PerHour += facilities * upstream.p0PerHour;
+    }
+    return ratio;
+  };
+
   const tiers = [];
   for (const cls of PI_TIERS) {
     const items = [...byId.values()]
       .filter((x) => x.cls === cls)
-      .map((x) => ({ ...x, unitCost: x.qty > 0 ? x.cost / x.qty : 0 }));
+      .map((x) => {
+        const recipe = piRecipeOf(x.id);
+        const ratio = ratioOf(x.id);
+        return {
+          ...x,
+          unitCost: x.qty > 0 ? x.cost / x.qty : 0,
+          time: recipe?.time ?? null, // 单周期秒数
+          out: recipe?.out ?? null, // 每周期产量
+          facility: cls === 'pi1' ? 'basic' : cls === 'pi4' ? 'highTech' : 'advanced', // 一级用基础工业设施，二、三级用高级工业设施，四级用高科技工业设施
+          facilityHours: recipe?.time > 0 ? round4((x.cycles * recipe.time) / 3600) : null, // 设施工时（设施·小时）
+          ratio: ratio
+            ? {
+                pi1: round4(ratio.pi1),
+                pi2: round4(ratio.pi2),
+                pi3: round4(ratio.pi3),
+                pi4: round4(ratio.pi4),
+                p0PerHour: round4(ratio.p0PerHour),
+                capacityPerHour: round4(ratio.capacityPerHour),
+              }
+            : null,
+        };
+      });
     if (!items.length) continue;
     items.sort((a, b) => b.cost - a.cost || a.id - b.id);
     tiers.push({
@@ -77,7 +142,119 @@ function summarizePlanetary(roots) {
       items,
     });
   }
-  return { tiers };
+
+  // 成品配方直接消耗的行星材料：只看每个成品根节点的直接子节点，按物品合并
+  const directMap = new Map();
+  for (const root of roots) {
+    for (const child of root.children ?? []) {
+      if (!DIRECT_PI_CLASSES.includes(child.cls)) continue;
+      const entry = directMap.get(child.id) ?? {
+        tier: child.cls,
+        id: child.id,
+        zh: child.zh,
+        en: child.en,
+        qty: 0,
+        madeQty: 0,
+        boughtQty: 0,
+        consumers: new Map(),
+      };
+      entry.qty += child.qty;
+      if (child.kind === 'make' && child.detail?.activity === 'pi') entry.madeQty += child.qty;
+      else entry.boughtQty += child.qty;
+      const consumer = entry.consumers.get(root.id) ?? { id: root.id, zh: root.zh, en: root.en, qty: 0 };
+      consumer.qty += child.qty;
+      entry.consumers.set(root.id, consumer);
+      directMap.set(child.id, entry);
+    }
+  }
+  const directOrder = ['pi4', 'pi3', 'pi2', 'pi1', 'pi0'];
+  const direct = [...directMap.values()]
+    .map((entry) => ({ ...entry, consumers: [...entry.consumers.values()].sort((a, b) => b.qty - a.qty || a.id - b.id) }))
+    .sort((a, b) => directOrder.indexOf(a.tier) - directOrder.indexOf(b.tier) || b.qty - a.qty || a.id - b.id);
+
+  // 行星原料（P0）：自产的一级行星产物每周期消耗的 P0 × 周期数
+  const p0Map = new Map();
+  for (const item of [...byId.values()].filter((x) => x.cls === 'pi1')) {
+    const recipe = piRecipeOf(item.id);
+    if (!recipe) continue;
+    for (const [matId, qtyPerCycle] of recipe.mats ?? []) {
+      if (nodes[matId]?.cls !== 'pi0') continue;
+      const entry = p0Map.get(matId) ?? { id: matId, zh: nodes[matId]?.zh ?? '', en: nodes[matId]?.en ?? `#${matId}`, qty: 0, consumers: new Map() };
+      entry.qty += item.cycles * qtyPerCycle;
+      const consumer = entry.consumers.get(item.id) ?? { id: item.id, zh: item.zh, en: item.en, qty: 0 };
+      consumer.qty += item.qty;
+      entry.consumers.set(item.id, consumer);
+      p0Map.set(matId, entry);
+    }
+  }
+  const p0 = [...p0Map.values()]
+    .map((entry) => ({ id: entry.id, zh: entry.zh, en: entry.en, qty: entry.qty, consumers: [...entry.consumers.values()].sort((a, b) => b.qty - a.qty || a.id - b.id) }))
+    .sort((a, b) => b.qty - a.qty || a.id - b.id);
+
+  return { tiers, direct, p0 };
+}
+
+/**
+ * 汇总工艺树里自制的中间产物（反应产物、制造的组件等），供「中间产物」页列出。
+ * 不含成品本身和行星开发（行星产物见 summarizePlanetary），也不含直接购买的中间物品（在外购物料里）。
+ * 同一种物品在各个成品的工艺树里分别出现，这里按“物品 + 配方”合并；被多处引用的节点，每处各算一次需求。
+ * @param {object[]} roots 各成品的工艺树根节点
+ * @param {object} nodes 工艺子图（取配方的单 run 产量、科技等级、是否蓝图原图，以及下游物品的名称）
+ * @param {(id:number)=>number|null} marketUnit 物品按当前采购方式直接购买的单价
+ */
+function summarizeIntermediates(roots, nodes, marketUnit) {
+  const rootIds = new Set(roots.map((root) => root.id));
+  const byKey = new Map(); // `${物品 id}:${配方下标}` -> 汇总项
+  const visit = (node, parent) => {
+    if (parent && node.kind === 'make' && node.k !== 'pi') {
+      const recipe = nodes[node.id]?.recipes?.[node.recipe];
+      const key = `${node.id}:${node.recipe}`;
+      const entry = byKey.get(key) ?? {
+        id: node.id,
+        en: node.en,
+        zh: node.zh,
+        cls: node.cls,
+        k: node.k,
+        recipe: node.recipe,
+        tech: recipe?.tech ?? null,
+        bpo: !!recipe?.bpo,
+        out: recipe?.out ?? null, // 单 run 产量
+        qty: 0, // 下游实际消耗的数量
+        produced: 0, // 实际产量（整批计算时可能多于需求）
+        runs: 0,
+        cost: 0, // 含下级产物的成本
+        fee: 0, // 安装费
+        bpc: 0, // 发明（蓝图副本）费用
+        perRunSec: null, // 单 run 工时（秒，按当前角色里做得最快的技能与设施加成）
+        timeSec: 0, // 总工时（秒，全部 run 连续在一个任务槽上）
+        me: node.detail.me,
+        te: node.detail.te,
+        marketUnit: marketUnit(node.id),
+        consumers: new Map(), // 直接消耗它的物品 id -> 数量
+      };
+      const d = node.detail;
+      entry.qty += node.qty;
+      entry.runs += d.runs ?? 0;
+      entry.produced += (d.runs ?? 0) * (entry.out ?? 0);
+      entry.cost += node.cost;
+      entry.fee += d.fee ?? 0;
+      entry.bpc += d.bpc?.total ?? 0;
+      if (entry.perRunSec == null && d.runs > 0) entry.perRunSec = (d.timeSec ?? 0) / d.runs;
+      entry.timeSec += d.timeSec ?? 0;
+      entry.consumers.set(parent.id, (entry.consumers.get(parent.id) ?? 0) + node.qty);
+      byKey.set(key, entry);
+    }
+    for (const child of node.children) visit(child, node);
+  };
+  for (const root of roots) visit(root, null);
+  return [...byKey.values()]
+    .map((entry) => ({
+      ...entry,
+      consumers: [...entry.consumers]
+        .map(([id, qty]) => ({ id, zh: nodes[id]?.zh ?? '', en: nodes[id]?.en ?? `#${id}`, qty, final: rootIds.has(id) }))
+        .sort((a, b) => b.qty - a.qty || a.id - b.id),
+    }))
+    .sort((a, b) => b.cost - a.cost || a.id - b.id);
 }
 
 /** 一个成品自己的成本构成：采购、提炼、安装费、发明、关税、抵扣、余料盈余。 */
@@ -87,7 +264,8 @@ function costBreakdown(root) {
     if (n.excess > 0) b.excess += n.excess;
     if (n.kind === 'buy') b.purchases += n.cost;
     else if (n.kind === 'refine') {
-      if (n.viaFamily) b.refine += n.cost;
+      // 只算提炼部分（own）：缺口直接购买的部分是购买子节点，已计入外购物料
+      if (n.viaFamily) b.refine += n.own;
       else b.credits -= n.own;
     } else if (n.kind === 'make') {
       b.fees += n.detail.fee ?? 0;
@@ -134,6 +312,7 @@ function walkPost(node, visit) {
  * @param {Array} [input.decryptors] 解码器
  * @param {(id:number, side:'sell'|'buy')=>number|null} input.priceOf 市场价格
  * @param {(id:number)=>number|null} [input.adjustedOf] ESI 调整后价格
+ * @param {(id:number)=>{avg7:number,avg30:number}|null} [input.volumeOf] 各矿石的 7/30 日日均成交量（用于提炼采购天数约束）
  * @param {object} [input.settings] 用户设置（在默认值基础上合并）
  * @param {Record<number, object>} [input.decisions] 每个节点的获取方式覆盖
  */
@@ -153,6 +332,8 @@ export function calculate(input) {
   // 采购按买一价（挂单收购）计价时，下购买订单同样要付经纪人费用（与挂单出售同一费率）；
   // 按卖一价是直接吃卖单，不计经纪费。
   const purchaseBrokerRate = S.buySide === 'buy' ? brokerFeeRate(skills) : 0;
+  // 矿物类产物购买时的买单价格比例（%）。它乘的是买单价格，所以只在采购按买一价计价时生效
+  const mineralRatio = S.buySide === 'buy' ? mineralBuyRatio(S) : 100;
 
   // ---- 角色 ---------------------------------------------------------------------
   const itemTimeSkills = Array.isArray(input.itemTimeSkills) || input.itemTimeSkills instanceof Set ? [...input.itemTimeSkills] : null;
@@ -181,34 +362,39 @@ export function calculate(input) {
 
   // ---- 价格 ---------------------------------------------------------------------
   const price = (id, side) => (input.priceOf ? input.priceOf(id, side) : null);
-  /** 成交单价：数量接近该价位挂单总量时向加权均价靠拢（由调用方的 fillPriceOf 实现） */
-  const unitPrice = (id, side, qty) => (input.fillPriceOf ? input.fillPriceOf(id, side, qty) : price(id, side));
-  /** 采购单价：按设置选择卖一价（立即买）或买一价（挂单收购，含经纪人费用）。 */
-  const purchaseUnitPrice = (id, qty) => {
-    const unit = unitPrice(id, S.buySide, qty);
-    return unit == null ? null : unit * (1 + purchaseBrokerRate);
+  /**
+   * 采购单价的乘数。挂单收购要付经纪人费用，按卖一价直接吃单不付。
+   * 矿物类产物（矿物 / 冰矿产物 / 卫星原材料）另有“买单价格比例”设置（见 rules.js 的 mineralBuyRatio）：
+   * 不到 100% 视为场外直接收购，不经过市场，不付挂单费用；100% 及以上仍是在市场挂买单收购。
+   */
+  const purchaseFactor = (id) => {
+    if (mineralRatio === 100 || familyOf(id) == null) return 1 + purchaseBrokerRate;
+    return (mineralRatio / 100) * (mineralRatio < 100 ? 1 : 1 + purchaseBrokerRate);
   };
-  /** 立即出售 qty 个单位、卖给买单的净收入。按 5% 分位买价估值，不被一两单位的高价买单误导。 */
-  const sellValue = (id, qty = 0) => {
-    const p = unitPrice(id, 'buy', qty);
+  /**
+   * 采购单价：按设置选择卖一价（立即买）或买一价（挂单收购，含经纪人费用）。
+   * 只看所选一侧的挂单：没有卖单就是买不到，不能拿买价来代替。不参考挂单量/深度。
+   */
+  const purchaseUnitPrice = (id) => {
+    const unit = price(id, S.buySide);
+    return unit == null ? null : unit * purchaseFactor(id);
+  };
+  /** 卖出/抵扣估值：按买一价（或 5% 分位买价，防止异常高价买单），不参考挂单量。 */
+  const sellValue = (id) => {
+    const p = price(id, 'buy');
     if (p == null) return null;
     const robust = input.robustPriceOf?.(id, 'buy');
     return (robust != null && robust > 0 ? Math.min(p, robust) : p) * (1 - salesTax);
   };
-  /** 采购单价：只看所选一侧的挂单（挂单收购含经纪费）。没有卖单就是买不到，不能拿买价来代替。 */
-  const buyUnit = (id) => {
-    const unit = price(id, S.buySide);
-    return unit == null ? null : unit * (1 + purchaseBrokerRate);
-  };
-  /** 单件体积（m³），来自 SDE 的 type 体积；数据里没有时按 0 计。 */
+  /** 采购单价（与 purchaseUnitPrice 同一个函数）：数据核心、解码器、提炼缺口直接购买、与“全部直接购买”的比较都用它。 */
+  const buyUnit = purchaseUnitPrice;
+  /** 单件体积（m³），来自 SDE 的打包体积（packagedVolume）；数据里没有时按 0 计。 */
   const volumeOf = (id) => {
     const v = Number(nodes[id]?.vol);
     return Number.isFinite(v) && v > 0 ? v : 0;
   };
   const adjusted = (id) => input.adjustedOf?.(id) ?? price(id, 'sell') ?? price(id, 'buy') ?? 0;
   const baseValue = (mats) => mats.reduce((sum, [id, qty]) => sum + qty * adjusted(id), 0);
-  /** 原料在所选价位的挂单量；用于排除挂单量不够的原料 */
-  const supply = (srcId) => (input.volumeOf ? input.volumeOf(srcId, S.buySide) : null);
 
   // 行星原料不可交易，按它所能制成的一级行星产物市价折算（或使用用户设定的固定单价）
   const p1OfP0 = new Map();
@@ -261,7 +447,6 @@ export function calculate(input) {
       yieldFraction: familyYield,
       batchCost,
       sellValue,
-      supply,
       pinned: S.oreChoice,
     });
     state.unit.set(id, estimate);
@@ -582,12 +767,21 @@ export function calculate(input) {
         yieldFraction: familyYield,
         batchCost,
         sellValue,
-        supply,
         pinned: S.oreChoice,
         // 与成本计算同一口径：按比例折算时批数可以是小数，这样比较“提炼还是购买”才公平
         scaled: S.batchMode === 'scaled',
+        volumeOf: input.volumeOf ?? null,
+        // 成交量上限内买不够矿石时，缺口按“购买”方式的单价直接补足
+        purchaseCost: buyUnit,
+        // 成交量约束的阈值（采购天数上限、低成交天数等），见 rules.js 的 volumeLimits
+        volumeConstraint: S.volumeConstraint,
       });
       plan.informational = !demands[family].used.size; // 仅作参考：工艺树里这类产物当前都是购买的
+      // 旧启发式方案的产物没有这两个字段（它的需求总是全部满足）
+      for (const m of plan.materials) {
+        m.shortfall ??= 0;
+        m.refined ??= m.demand;
+      }
       for (const id of plan.unrefinable) state.unit.delete(id); // 没有可购买的原料：这种产物只能购买
       let rawSurplus = 0;
       if (S.creditByproducts) for (const m of plan.materials) rawSurplus += m.surplus * (sellValue(m.id, m.surplus) ?? 0);
@@ -596,18 +790,27 @@ export function calculate(input) {
       plan.surplusCredit = appliedSurplus;
       plan.surplusExcess = rawSurplus - appliedSurplus;
       plan.netCost = plan.oreCost - appliedSurplus;
-      // 把总成本按市价占比分摊到各种产物，得到单位提炼成本
-      const weights = new Map(plan.materials.map((m) => [m.id, m.demand * (buyUnit(m.id) ?? 0)]));
+      // 缺口：成交量上限内买不够矿石、改为直接购买的部分，按采购单价计入；
+      // 买不到的缺口（unmet）没有成本可计，只在汇总时提示
+      const boughtUnit = (m) => (m.shortfall > 0 && buyUnit(m.id) > 0 ? buyUnit(m.id) : null);
+      plan.purchaseCost = plan.materials.reduce((sum, m) => sum + m.shortfall * (boughtUnit(m) ?? 0), 0);
+      plan.unmet = plan.materials.filter((m) => m.shortfall > 0 && boughtUnit(m) == null).map((m) => ({ id: m.id, qty: m.shortfall }));
+      // 把提炼净成本按市价占比分摊到各种产物的提炼部分，得到提炼部分的单位成本（refineUnit）；
+      // 再按数量占比混入缺口的直接购买，得到综合单位成本
+      // 权重是“提炼部分 × 市价”。采购那一侧没有挂单的产物改用另一侧的价格，否则权重为 0、提炼成本被算成 0
+      const weights = new Map(plan.materials.map((m) => [m.id, m.refined * (buyUnit(m.id) ?? price(m.id, 'buy') ?? price(m.id, 'sell') ?? 0)]));
       const weightSum = [...weights.values()].reduce((a, b) => a + b, 0);
-      const demandSum = plan.materials.reduce((sum, m) => sum + m.demand, 0);
+      const refinedSum = plan.materials.reduce((sum, m) => sum + m.refined, 0);
       for (const m of plan.materials) {
-        const share = weightSum > 0 ? weights.get(m.id) / weightSum : m.demand / demandSum;
-        m.unit = (plan.netCost * share) / m.demand;
+        const share = weightSum > 0 ? weights.get(m.id) / weightSum : refinedSum > 0 ? m.refined / refinedSum : 1 / plan.materials.length;
+        const refineCost = plan.netCost * share;
+        m.refineUnit = m.refined > 0 ? refineCost / m.refined : 0;
+        m.unit = (refineCost + m.shortfall * (boughtUnit(m) ?? 0)) / m.demand;
         state.unit.set(m.id, m.unit);
       }
-      // 与“全部直接购买”比较；提炼不了的产物在两种方案里都按购买计
+      // 与“全部直接购买”比较；提炼不了的产物在两种方案里都按购买计，缺口按采购单价计入提炼一方
       const buyTotals = { cost: 0, known: true };
-      const refineTotals = { cost: plan.netCost, known: true };
+      const refineTotals = { cost: plan.netCost + plan.purchaseCost, known: plan.unmet.length === 0 };
       const add = (totals, id, qty) => {
         const unit = buyUnit(id);
         if (unit == null) totals.known = false;
@@ -649,6 +852,8 @@ export function calculate(input) {
   const root = tree.root;
   const taskList = collectTasks(tree.roots, nodes);
   const totals = { purchases: 0, refine: 0, fees: 0, bpc: 0, piTax: 0, credits: 0, excess: 0, jobSeconds: 0, jobs: 0 };
+  /** 发明（T2 蓝图）的明细：每个需要发明的节点一条，供成本构成页列出数据核心/解码器等材料 */
+  const invention = [];
   const purchases = new Map();
   const finalUnit = new Map();
   for (const plan of Object.values(plans)) for (const m of plan.materials) finalUnit.set(m.id, m.unit);
@@ -669,15 +874,54 @@ export function calculate(input) {
     entry.volume += qty * unitVolume;
     purchases.set(id, entry);
   };
-  // 按买一价抵扣的产物数量汇总，用于检查市场深度
-  const surplus = new Map();
-  const addSurplus = (id, qty) => {
-    if (qty > 0) surplus.set(id, (surplus.get(id) ?? 0) + qty);
-  };
+  /** 提炼缺口里直接购买的部分：挂在提炼节点下的购买子节点。数量、单价、成本在创建时写好，汇总时按普通购买节点处理。 */
+  const shortfallBuyNode = (n, qty, unit) => ({
+    id: n.id,
+    en: n.en,
+    zh: n.zh,
+    cls: n.cls,
+    qty,
+    kind: 'buy',
+    k: null,
+    recipe: null,
+    src: null,
+    family: null,
+    viaFamily: false,
+    p1: null,
+    noPrice: false,
+    options: [],
+    detail: { shortfall: true },
+    children: [],
+    excess: 0,
+    own: qty * unit,
+    unitCost: unit,
+    cost: qty * unit,
+    fallback: false,
+  });
+  // 提炼缺口里直接购买的部分：按占比拆到工艺树中各处对这种产物的需求上
+  const boughtParts = new Map(); // 产物 id -> { share, unit }
+  for (const plan of Object.values(plans)) {
+    for (const m of plan.materials) {
+      const unit = m.shortfall > 0 && buyUnit(m.id) > 0 ? buyUnit(m.id) : null;
+      if (unit != null) boughtParts.set(m.id, { share: m.shortfall / m.demand, unit });
+    }
+  }
+  // 汇总之前，先按先序遍历把提炼节点结算好（用最终规划的综合单价），并把直接购买的部分挂成购买子节点；
+  // 之后的汇总遍历里，子节点和普通购买节点走同一套统计。
+  // 同一个矿物节点对象可能被多处共用：每次访问都整体替换一次子节点，先序遍历随后也会访问到新挂的子节点，
+  // 所以每处需求恰好各算一次
+  for (const productRoot of tree.roots) {
+    walk(productRoot, (n) => {
+      if (!(n.viaFamily && finalUnit.has(n.id))) return;
+      const part = boughtParts.get(n.id);
+      const boughtQty = part ? n.qty * part.share : 0;
+      n.own = n.qty * finalUnit.get(n.id) - boughtQty * (part?.unit ?? 0);
+      n.children = part ? [shortfallBuyNode(n, boughtQty, part.unit)] : [];
+    });
+  }
   // 工艺树里实际用到提炼的类别；其余类别的提炼方案仅供参考，不计入采购清单
   const usedFamilies = new Set();
   walkPost(root, (n) => {
-    if (n.viaFamily && finalUnit.has(n.id)) n.own = n.qty * finalUnit.get(n.id); // 用最终规划的单位成本结算
     n.cost = n.children.reduce((sum, c) => sum + c.cost, 0) + n.own;
     if (n.cost < 0) {
       // 兜底：子节点成本在收敛后变小时，抵扣也不能让成本变成负数，超出部分并入余料盈余
@@ -693,11 +937,10 @@ export function calculate(input) {
       if (n.cls === 'pi0' && n.noPrice && n.p1) missing.add(n.p1);
     } else if (n.kind === 'refine') {
       if (n.viaFamily) {
-        totals.refine += n.cost;
+        totals.refine += n.own; // 只算提炼部分；缺口直接购买的部分已作为购买子节点计入外购物料
         usedFamilies.add(n.family);
       } else {
         totals.credits += n.own;
-        for (const by of n.detail.byproducts ?? []) addSurplus(by.id, by.qty);
       }
     } else if (n.kind === 'none') {
       missing.add(n.id);
@@ -705,16 +948,56 @@ export function calculate(input) {
       totals.fees += n.detail.fee ?? 0;
       totals.piTax += n.detail.piTax ?? 0;
       totals.credits -= n.detail.surplusCreditApplied ?? n.detail.surplusCredit ?? 0;
-      addSurplus(n.id, n.detail.surplusQty ?? 0);
       totals.jobSeconds += n.detail.timeSec ?? 0;
       totals.jobs += 1;
       const bpc = n.detail.bpc;
       if (bpc?.total) {
         totals.bpc += bpc.total;
-        for (const d of bpc.datacores) {
-          if (d.unit) addPurchase(d.id, d.qty * bpc.count, d.unit, 'datacore');
+        // 一张蓝图副本（bpc.runs 个 run）需要 bpc.bpcs 张副本向上取整；每张副本的期望尝试次数为 bpc.attempts
+        const bpcs = Math.max(1, bpc.bpcs ?? Math.ceil(bpc.count / bpc.runs - 1e-9));
+        const datacores = bpc.datacores.map((d) => {
+          const qty = d.qty * bpcs;
+          if (d.unit) addPurchase(d.id, qty, d.unit, 'datacore');
           else missing.add(d.id);
+          return { id: d.id, zh: nodes[d.id]?.zh ?? '', en: nodes[d.id]?.en ?? `#${d.id}`, qtyPerCopy: d.qty, totalQty: qty, unit: d.unit, costPerCopy: d.cost, totalCost: d.cost * bpcs };
+        });
+        let decryptor = null;
+        if (bpc.decryptor != null) {
+          const dec = decryptors.find((d) => d.id === bpc.decryptor) ?? null;
+          const unit = buyUnit(bpc.decryptor);
+          const qtyPerCopy = bpc.attempts;
+          const totalQty = qtyPerCopy * bpcs;
+          if (unit) addPurchase(bpc.decryptor, totalQty, unit, 'decryptor');
+          else missing.add(bpc.decryptor);
+          decryptor = {
+            id: bpc.decryptor,
+            zh: dec?.zh ?? dec?.name ?? '',
+            en: dec?.en ?? dec?.name ?? `#${bpc.decryptor}`,
+            qtyPerCopy,
+            totalQty,
+            unit: unit ?? 0,
+            costPerCopy: bpc.decryptorCost,
+            totalCost: bpc.decryptorCost * bpcs,
+          };
         }
+        const perCopyCost = bpc.copyFee + bpc.inventionFee + bpc.datacores.reduce((sum, d) => sum + d.cost, 0) + bpc.decryptorCost;
+        invention.push({
+          productId: n.id,
+          zh: n.zh,
+          en: n.en,
+          recipeBp: n.detail.bp,
+          copies: bpcs,
+          runsPerCopy: bpc.runs,
+          totalRuns: bpc.count,
+          probability: bpc.probability,
+          attempts: bpc.attempts,
+          copyFeePerCopy: bpc.copyFee,
+          inventionFeePerCopy: bpc.inventionFee,
+          perCopyCost,
+          totalCost: bpc.total,
+          datacores,
+          decryptor,
+        });
       }
     }
   });
@@ -726,27 +1009,10 @@ export function calculate(input) {
       if (unit == null) missing.add(ore.srcId);
       addPurchase(ore.srcId, ore.units, unit ?? 0, entries[ore.srcId]?.k === 'ice' ? 'ice_ore' : entries[ore.srcId]?.k === 'moon' ? 'moon_ore' : 'ore');
     }
+    // 买不到、成交量上限内买不够矿石提炼的缺口：没有成本可计，按“没有市场挂单”提示
+    for (const item of plan.unmet ?? []) missing.add(item.id);
     totals.excess += plan.surplusExcess ?? 0;
-    if (S.creditByproducts && usedFamilies.has(plan.family)) for (const m of plan.materials) addSurplus(m.id, m.surplus);
   }
-  // 采购量超过该价位挂单量时，实际要吃更深的挂单，成本会高于当前单价
-  const thinPurchases = [];
-  if (input.volumeOf) {
-    for (const p of purchases.values()) {
-      if (p.cls === 'pi0' || !(p.qty > 0)) continue;
-      const volume = input.volumeOf(p.id, S.buySide);
-      if (volume != null && p.qty > volume) thinPurchases.push({ id: p.id, qty: p.qty, volume });
-    }
-  }
-  // 抵扣数量超过买单价位的挂单量时，实际能卖出的价格会比买一价低
-  const thinMarket = [];
-  if (input.volumeOf) {
-    for (const [id, qty] of surplus) {
-      const volume = input.volumeOf(id, 'buy');
-      if (volume != null && qty > volume) thinMarket.push({ id, qty, volume });
-    }
-  }
-
   const brokerRate = S.saleMode === 'order' ? brokerFeeRate(skills) : 0;
   // 余料盈余：各成品子树的节点封顶超出部分 + 实际用到的提炼方案里分摊到各成品的部分（按提炼成本占比）
   const productNodeExcess = tree.roots.map((productRoot) => {
@@ -759,7 +1025,7 @@ export function calculate(input) {
   const refinedCosts = tree.roots.map((productRoot) => {
     let sum = 0;
     walkPost(productRoot, (n) => {
-      if (n.kind === 'refine' && n.viaFamily) sum += n.cost;
+      if (n.kind === 'refine' && n.viaFamily) sum += n.own; // 只按提炼部分分摊，不含缺口直接购买的部分
     });
     return sum;
   });
@@ -767,7 +1033,7 @@ export function calculate(input) {
   const familyExcess = [...usedFamilies].reduce((sum, family) => sum + (plans[family]?.surplusExcess ?? 0), 0);
   const productSummaries = tree.roots.map((productRoot, index) => {
     const { id, qty } = products[index];
-    const unit = unitPrice(Number(id), S.saleMode === 'instant' ? 'buy' : 'sell', Number(qty));
+    const unit = price(Number(id), S.saleMode === 'instant' ? 'buy' : 'sell');
     if (unit == null) missing.add(Number(id));
     const gross = (unit ?? 0) * Number(qty);
     const sale = { unit, gross, broker: gross * brokerRate, tax: gross * salesTax, net: gross * (1 - brokerRate - salesTax) };
@@ -828,25 +1094,25 @@ export function calculate(input) {
       profit,
       margin: sale.net > 0 ? profit / sale.net : 0,
       roi: totalCost > 0 ? profit / totalCost : 0,
-      profitPerJobHour: profit / (totals.jobSeconds / 3600),
+      // 成品全部是购买来的（没有任何工序）时没有工时可言，这个指标不适用
+      profitPerJobHour: totals.jobSeconds > 0 ? profit / (totals.jobSeconds / 3600) : null,
       jobHours: totals.jobSeconds / 3600,
       jobSeconds: totals.jobSeconds,
       breakdown: { ...totals, credits: -totals.credits + 0 }, // “+ 0” 去掉 -0
       marketUnit: single ? single.marketUnit : null,
-      /** 采购量超过卖方挂单量的物品：[{ id, qty, volume }] */
-      thinPurchases,
-      /** 抵扣数量超过买方挂单量的物品：[{ id, qty, volume }] */
-      thinMarket,
     },
     purchases: [...purchases.values()].sort((a, b) => b.cost - a.cost),
     rawGroups: [...rawGroups.values()].sort((a, b) => b.cost - a.cost),
     refinePlans: plans,
     refineYield: familyYield,
-    /** 自产的行星开发产物（四级→一级），每级含需求数量、周期、含下级成本与小计 */
-    planetary: summarizePlanetary(tree.roots),
+    invention,
+    /** 自产的行星开发产物（四级→一级），每级含需求数量、周期、含下级成本与小计；另含成品直接使用的行星材料与 P0 需求 */
+    planetary: summarizePlanetary(tree.roots, nodes),
+    /** 自制的中间产物（反应产物、制造的组件等），按“物品 + 配方”合并，含下游用途 */
+    intermediates: summarizeIntermediates(tree.roots, nodes, buyUnit),
     missing: [...missing].filter((id) => id != null && buyUnit(id) == null),
     settings: S,
     /** 供界面复用的估值函数，保证与计算口径一致 */
-    helpers: { buyUnit, sellValue, batchCost, supply },
+    helpers: { buyUnit, sellValue, batchCost, volumeOf: input.volumeOf ?? null },
   };
 }

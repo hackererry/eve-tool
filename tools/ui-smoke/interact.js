@@ -85,18 +85,55 @@
     check('修改数量后各成品的明细跟着变', document.querySelector('#summary .tile-wide')?.textContent.includes('1,000'), text(document.querySelector('#summary .tile-wide'))?.slice(0, 80));
 
     // 3) 标签页切换
-    const tabIds = { 工艺树: 'tree', 原材料汇总: 'raw', 提炼方案: 'refine', 成本构成: 'cost', 任务安排: 'schedule' };
+    const tabIds = { 工艺树: 'tree', 原材料汇总: 'raw', 中间产物: 'intermediates', 行星产物: 'planetary', 提炼方案: 'refine', 成本构成: 'cost', 任务安排: 'schedule' };
     for (const [name, id] of Object.entries(tabIds)) {
       await clickTab(name);
       const pane = document.querySelector('.pane:not([hidden])');
       check(`切换到“${name}”`, pane?.id === `pane-${id}` && pane.textContent.trim().length > 50 && location.hash.includes(`tab=${id}`), `${pane?.children.length} 个子元素`);
     }
-    check('各标签页都没有把空值渲染成文字', !/\bnull\b|\bundefined\b/.test(text($('pane-cost')) + text($('pane-raw')) + text($('pane-refine'))), '');
-    const rawPlanetGroups = [...document.querySelectorAll('#pane-raw .group h3')].map((h) => text(h)).filter((name) => /行星产物/.test(name));
+    check('各标签页都没有把空值渲染成文字', !/\bnull\b|\bundefined\b/.test(text($('pane-cost')) + text($('pane-raw')) + text($('pane-intermediates')) + text($('pane-planetary')) + text($('pane-refine'))), '');
+    // 全流程自制的地精灵 II 有反应产物和组件两类中间产物
+    const intermediateGroups = [...document.querySelectorAll('#pane-intermediates .group h3')].map((h) => text(h));
     check(
-      '原材料汇总列出自产行星产物各级',
-      /自产行星产物（行星开发各级）/.test(text($('pane-raw'))) && rawPlanetGroups.length > 0 && /含下级成本/.test(text($('pane-raw'))),
-      rawPlanetGroups.join(' | '),
+      '中间产物清单分一级反应、二级反应和制造三组，并列出蓝图参数、成本和下游用途',
+      intermediateGroups.some((name) => /^一级反应产物/.test(name)) && intermediateGroups.some((name) => /^二级反应产物/.test(name)) && intermediateGroups.some((name) => /^制造的中间产物/.test(name)) && ['蓝图参数', '单位成本', '下游用途'].every((label) => [...document.querySelectorAll('#pane-intermediates thead th')].some((th) => text(th) === label)),
+      intermediateGroups.map((name) => name.slice(0, 30)).join(' | '),
+    );
+    const planetText = text($('pane-planetary'));
+    check(
+      '行星产物页列出直接行星材料、层级需求、P0 资源、产线排布与设施配比',
+      /成品直接使用的行星材料/.test(planetText) &&
+        /自产行星产物（按层级）/.test(planetText) &&
+        /所需行星原料（P0）/.test(planetText) &&
+        /可生产的星球类型/.test(planetText) &&
+        /(温和行星|贫瘠行星|冰体行星|海洋行星|气体行星|风暴行星|熔岩行星|等离子行星)/.test(planetText) &&
+        /产线排布/.test(planetText) &&
+        /基础工业设施/.test(planetText) &&
+        /高级工业设施/.test(planetText) &&
+        /上下游设施配比/.test(planetText) &&
+        /每 1 座设施需要搭配的上游设施/.test(planetText) &&
+        ['1 天', '3 天', '7 天', '30 天'].every((label) => [...document.querySelectorAll('#pane-planetary button')].some((b) => text(b) === label)),
+      planetText.slice(0, 160),
+    );
+    const rawDedupeText = text($('pane-raw'));
+    check(
+      '原材料汇总列出发明材料，行星原料和行星产物改为指向行星产物页',
+      /数据核心/.test(rawDedupeText) &&
+        /发明用的数据核心、解码器已按物料汇总列入/.test(rawDedupeText) &&
+        ![...document.querySelectorAll('#pane-raw .group h3')].some((h) => /^行星原料/.test(text(h))) &&
+        /行星原料（P0）.*不在此列出.*详见“行星产物”页/.test(rawDedupeText) &&
+        /行星产物（直接使用的行星材料、各级需求与产线排布）见“行星产物”页/.test(rawDedupeText) &&
+        !/发明材料与费用（T2 蓝图）/.test(rawDedupeText),
+      rawDedupeText.slice(0, 160),
+    );
+    const costDedupeText = text($('pane-cost'));
+    check(
+      '成本构成不再显示行星成本表与产物发明表，改为提示在对应页',
+      !/行星开发各级成本/.test(costDedupeText) &&
+        /行星产物、直接使用的行星材料、各级成本与产线排布见“行星产物”页/.test(costDedupeText) &&
+        !/发明材料与费用（T2 蓝图）/.test(costDedupeText) &&
+        /发明用的数据核心、解码器已按物料汇总在“原材料汇总”页/.test(costDedupeText),
+      costDedupeText.slice(0, 120),
     );
     const rawVolumeText = text($('pane-raw'));
     check(
@@ -104,19 +141,20 @@
       /总体积 .+m³/.test(rawVolumeText) && /体积 .+m³/.test(rawVolumeText) && /物品数量单价成本体积/.test(rawVolumeText),
       rawVolumeText.slice(0, 100),
     );
-    const costPlanetText = text($('pane-cost'));
-    check(
-      '成本构成列出 行星开发各级成本',
-      /行星开发各级成本/.test(costPlanetText) && /成本小计（含下级）/.test(costPlanetText) && /本级新增/.test(costPlanetText),
-      costPlanetText.slice(costPlanetText.indexOf('行星开发各级成本'), costPlanetText.indexOf('行星开发各级成本') + 80),
-    );
     check('提炼方案页列出三类矿物类产物', document.querySelectorAll('#pane-refine .group').length === 3, document.querySelectorAll('#pane-refine .group').length);
     const oreSelects = [...document.querySelectorAll('#pane-refine .ore-select')];
     check('提炼方案的矿石下拉框显示了当前选用的矿石', oreSelects.length > 0 && oreSelects.every((s) => s.selectedOptions[0]?.textContent.trim().length > 3), oreSelects.slice(0, 3).map((s) => s.selectedOptions[0]?.textContent.slice(0, 24)).join(' | '));
     const refineText = text($('pane-refine'));
     check(
       '提炼方案页的产物显示具体名称并列出余料盈余明细',
-      /三钛合金|类晶体胶矿|Tritanium/.test(refineText) && /余料盈余明细/.test(refineText) && /盈余产物/.test(refineText) && /估值单价/.test(refineText),
+      /三钛合金|类晶体胶矿|Tritanium/.test(refineText) &&
+        /余料盈余明细/.test(refineText) &&
+        /盈余产物/.test(refineText) &&
+        /估值单价/.test(refineText) &&
+        /7日均成交量/.test(refineText) &&
+        /低于均值70%的天数/.test(refineText) &&
+        /采购天数/.test(refineText) &&
+        /成交历史截至/.test(refineText),
       refineText.slice(refineText.indexOf('余料盈余明细'), refineText.indexOf('余料盈余明细') + 120),
     );
     check(
@@ -238,6 +276,12 @@
     const oneCharacter = makespan();
     check('任务安排页显示完成用时与整体每小时利润', toMinutes(oneCharacter) > 0 && /整体每小时利润/.test(text($('pane-schedule'))), oneCharacter);
     check('默认有一个满技能角色：制造、反应、科学各 11 个任务槽', document.querySelectorAll('#pane-schedule .char-card').length === 1 && /制造槽 11 · 反应槽 11 · 科学槽 11/.test(text(document.querySelector('#pane-schedule .char-head'))), text(document.querySelector('#pane-schedule .char-head')));
+    const stageBoxes = [...document.querySelectorAll('#pane-schedule .char-stages input[type="checkbox"]')];
+    check(
+      '角色卡可以勾选负责的制造阶段（默认全选 6 个阶段）',
+      stageBoxes.length === 6 && stageBoxes.every((box) => box.checked) && /负责阶段（未勾选的阶段不会派给该角色）/.test(text(document.querySelector('#pane-schedule .char-stages'))),
+      `${stageBoxes.length} 个复选框，勾选 ${stageBoxes.filter((box) => box.checked).length} 个`,
+    );
     check('时间轴有任务条和刻度', document.querySelectorAll('#pane-schedule .gbar').length > 3 && document.querySelectorAll('#pane-schedule .gantt-tick').length >= 2, `${document.querySelectorAll('#pane-schedule .gbar').length} 个任务条`);
     check('图例列出三类任务', document.querySelectorAll('#pane-schedule .legend-item').length === 3, '');
     check('有每个角色的任务清单', /任务安排（\d+ 项/.test(text(document.querySelector('#pane-schedule .task-list summary'))), text(document.querySelector('#pane-schedule .task-list summary')));

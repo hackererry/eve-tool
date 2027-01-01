@@ -3,17 +3,21 @@ import test from 'node:test';
 import {
   brokerFeeRate,
   buildFacilities,
-  estimateFill,
+  defaultSettings,
   inventionProbability,
   jobFee,
   materialQuantity,
   mergeSettings,
+  mineralBuyRatio,
+  planetaryScheduleForPlanets,
+  planetsForPi,
   reprocessingYield,
   rigBonuses,
   salesTaxRate,
   scrapYield,
   securityMultiplier,
   splitRuns,
+  volumeLimits,
 } from '../web/rules.js';
 
 const SKILLS_MAX = { reprocessing: 5, reprocessingEfficiency: 5, oreProcessing: 5, scrapmetal: 5, industry: 5, advancedIndustry: 5, specific: 5, science: 5, encryption: 5, accounting: 5, brokerRelations: 5, factionStanding: 0, corpStanding: 0, implant: 0 };
@@ -74,19 +78,6 @@ test('发明成功率：基础概率 × 技能 × 解码器，且不超过 100%'
   assert.equal(inventionProbability(0, SKILLS_MAX), 0);
 });
 
-test('市场深度：数量不超过挂单量的 5% 时是最优价，达到挂单总量时是加权均价', () => {
-  const entry = { sell: 100, sellVol: 1000, sellWavg: 200, buy: 90, buyVol: 500, buyWavg: 50 };
-  const near = (actual, expected) => assert.ok(Math.abs(actual - expected) < 1e-9, `${actual} ≈ ${expected}`);
-  assert.equal(estimateFill(entry, 'sell', 1), 100);
-  assert.equal(estimateFill(entry, 'sell', 50), 100); // 正好 5%
-  near(estimateFill(entry, 'sell', 525), 150); // 5% ~ 100% 之间线性：份额 (0.525 − 0.05) / 0.95 = 0.5
-  near(estimateFill(entry, 'sell', 1000), 200);
-  near(estimateFill(entry, 'sell', 5000), 200);
-  near(estimateFill(entry, 'buy', 262.5), 70); // 份额 0.5：90 − 40 × 0.5
-  assert.equal(estimateFill({ sell: 100 }, 'sell', 1e9), 100); // 没有深度信息时退回最优价
-  assert.equal(estimateFill(null, 'sell', 1), null);
-});
-
 test('改装件安等倍率', () => {
   assert.equal(securityMultiplier('hs'), 1);
   assert.equal(securityMultiplier('ls'), 1.9);
@@ -134,4 +125,56 @@ test('设置合并：嵌套对象逐项合并，未给出的项保留默认值',
   const base = { nested: { x: 1 } };
   mergeSettings(base, null).nested.x = 2;
   assert.equal(base.nested.x, 1);
+});
+
+test('成交量约束的阈值：默认 7 / 14 / 70 / 20，取整并限制范围，采购天数上限不超过剔除天数', () => {
+  const defaults = { strictDays: 7, maxDays: 14, lowPercent: 70, lowDays: 20 };
+  assert.deepEqual(defaultSettings().volumeConstraint, defaults);
+  assert.deepEqual(volumeLimits({}), defaults);
+  assert.deepEqual(volumeLimits(undefined), defaults);
+  assert.deepEqual(volumeLimits({ volumeConstraint: { strictDays: 3, maxDays: 10, lowPercent: 60.4, lowDays: 12.6 } }), { strictDays: 3, maxDays: 10, lowPercent: 60, lowDays: 13 });
+  // 超出范围的截到边界；0、负数、非数字用默认值
+  assert.deepEqual(volumeLimits({ volumeConstraint: { strictDays: 100, maxDays: 500, lowPercent: 0, lowDays: -5 } }), { strictDays: 60, maxDays: 60, lowPercent: 70, lowDays: 20 });
+  assert.deepEqual(volumeLimits({ volumeConstraint: { strictDays: 'abc', maxDays: null, lowPercent: 'x' } }), { strictDays: 7, maxDays: 14, lowPercent: 70, lowDays: 20 });
+  // 采购天数必须小于几天：大于剔除天数时按剔除天数算
+  assert.equal(volumeLimits({ volumeConstraint: { strictDays: 20, maxDays: 10 } }).strictDays, 10);
+  assert.deepEqual(volumeLimits({ volumeConstraint: { maxDays: 5, lowPercent: 200, lowDays: 99 } }), { strictDays: 5, maxDays: 5, lowPercent: 100, lowDays: 30 });
+});
+
+test('矿物类产物买单价格比例：默认 100，取整并限制在 10～200，缺失或不合法用默认值', () => {
+  assert.deepEqual(defaultSettings().mineralPurchase, { ratio: 100 });
+  assert.equal(mineralBuyRatio({}), 100);
+  assert.equal(mineralBuyRatio(undefined), 100);
+  assert.equal(mineralBuyRatio({ mineralPurchase: { ratio: 85.6 } }), 86);
+  assert.equal(mineralBuyRatio({ mineralPurchase: { ratio: 5 } }), 10);
+  assert.equal(mineralBuyRatio({ mineralPurchase: { ratio: 500 } }), 200);
+  for (const bad of [0, -20, null, 'x', Number.NaN]) assert.equal(mineralBuyRatio({ mineralPurchase: { ratio: bad } }), 100);
+});
+
+test('行星产线星球数估算：指挥中心升级 V 的 CPU / 电网与发射台', () => {
+  assert.deepEqual(planetsForPi({}), { planets: 0, cpu: 0, power: 0, launchpads: 0 });
+  const small = planetsForPi({ basic: 11 });
+  assert.equal(small.planets, 1);
+  assert.equal(small.launchpads, 1);
+  assert.equal(small.cpu, 11 * 200 + 3600);
+  assert.equal(small.power, 11 * 800 + 700);
+  // 以前实算过的两档：1 天档 11001 基础 + 6382 高级 ≈ 726 颗；7 天档 ≈ 104 颗
+  assert.equal(planetsForPi({ basic: 11001, advanced: 6382 }).planets, 726);
+  assert.equal(planetsForPi({ basic: 1575, advanced: 916 }).planets, 104);
+  // 只有高科技设施（四级）时同样计入设施与发射台
+  assert.deepEqual(planetsForPi({ highTech: 1 }), { planets: 1, cpu: 1100 + 3600, power: 400 + 700, launchpads: 1 });
+});
+
+test('按星球数反推制造时间：设施装不下时给出最少星球数，能装下时时间随星球数缩短', () => {
+  const items = Array.from({ length: 30 }, () => ({ facility: 'basic', facilityHours: 1000 }));
+  const none = planetaryScheduleForPlanets(items, 1);
+  assert.equal(none.feasible, false);
+  assert.equal(none.minPlanets, 2); // 30 种产物每种至少 1 座设施
+  const ten = planetaryScheduleForPlanets(items, 10);
+  const twenty = planetaryScheduleForPlanets(items, 20);
+  assert.equal(ten.feasible, true);
+  assert.ok(twenty.days < ten.days);
+  assert.equal(ten.facilities.reduce((a, b) => a + b, 0) > 0, true);
+  assert.ok(ten.colony.planets <= 10);
+  assert.ok(Math.abs(ten.days - Math.max(...ten.times)) < 1e-9);
 });

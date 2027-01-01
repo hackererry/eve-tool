@@ -1,5 +1,5 @@
 /** 生产清单（左侧）与工艺树标签页里的成品切换条。只渲染，不改状态；操作通过 actions 回调交给 app.js。 */
-import { fmtIsk, fmtVol, h } from './format.js';
+import { fmtIsk, fmtQty, fmtVol, h } from './format.js';
 import { activePlan } from './plans.js';
 
 /**
@@ -46,6 +46,10 @@ export function renderPlanBar(container, state, actions) {
         if (event.key === 'Enter') confirm();
         else if (event.key === 'Escape') actions.cancelEdit();
       },
+      // 重算会把方案栏整块重绘：把正在输入的文字写回状态，重绘后不丢
+      oninput: () => {
+        state.planEdit.value = input.value;
+      },
     });
     input.value = state.planEdit.value ?? '';
     const confirm = () => {
@@ -88,12 +92,112 @@ export function renderPlanBar(container, state, actions) {
       button('删除', '删除当前方案（当前页面内容保留，变为未保存状态）', () => actions.remove(), !active),
       button('导出', '把当前方案导出为 JSON 文件', () => actions.export(), !active),
       button('导入', '从 JSON 文件导入方案', () => fileInput.click()),
+      button('历史', '查看工作区的历史快照，可恢复到历史版本', () => actions.openHistory()),
       fileInput,
     ),
+    historyBlock(state, actions),
   );
 }
 
-/** 左侧的生产清单：每个成品一行，可以改数量、移除，点名称在工艺树里查看它。 */
+/** 工作区历史快照面板。每份快照可以整体恢复，也可以把其中某个方案恢复成一个新方案。 */
+function historyBlock(state, actions) {
+  const hist = state.planHistory;
+  if (!hist?.open) return null;
+  const timeText = (iso) => {
+    const date = new Date(iso);
+    return Number.isNaN(date.getTime()) ? '' : date.toLocaleString('zh-CN', { hour12: false });
+  };
+  const body = hist.loading
+    ? h('p', { class: 'hint' }, '正在读取历史记录…')
+    : hist.error
+      ? h('p', { class: 'hint neg' }, `读取失败：${hist.error}`)
+      : !hist.items?.length
+        ? h('p', { class: 'hint' }, '还没有历史快照。')
+        : hist.items.map((item) =>
+            h(
+              'div',
+              { class: 'plan-history-item' },
+              h(
+                'div',
+                { class: 'plan-history-head' },
+                h('span', null, `${timeText(item.createdAt)} · 版本 ${item.rev ?? '—'}`),
+                h('button', { type: 'button', class: 'btn btn-sm', title: '用这份快照整体覆盖当前工作区（当前版本会先自动存一份快照）', onclick: () => actions.restoreHistoryWorkspace(item.id) }, '整体恢复'),
+              ),
+              ...(item.plans ?? []).map((plan) =>
+                h(
+                  'div',
+                  { class: 'plan-history-row' },
+                  h('span', null, `${plan.name}（${fmtQty(plan.products)} 个成品）`),
+                  h('button', { type: 'button', class: 'btn btn-sm', onclick: () => actions.restoreHistoryPlan(item.id, plan.id) }, '恢复为新方案'),
+                ),
+              ),
+            ),
+          );
+  return h(
+    'div',
+    { class: 'plan-history' },
+    h('div', { class: 'plan-head' }, h('strong', null, '历史记录'), h('button', { type: 'button', class: 'btn btn-sm', onclick: () => actions.closeHistory() }, '关闭')),
+    body,
+  );
+}
+
+/** 当前正在拖拽的指针操作，重新开始拖拽或松手时清理监听 */
+let planDrag = null;
+
+/** 拖拽手柄按下：跟随指针移动，高亮目标位置，松手时调用 actions.move 调整生产清单顺序。 */
+function startPlanDrag(event, sourceId, actions) {
+  if (event.button != null && event.button !== 0) return;
+  event.preventDefault();
+  const handle = event.currentTarget;
+  const row = handle?.closest?.('.plan-row');
+  if (!row) return;
+  planDrag?.cleanup();
+  let drop = null;
+  let marked = null;
+  const clearMark = () => {
+    marked?.classList.remove('is-drop-before', 'is-drop-after');
+    marked = null;
+  };
+  const cleanup = () => {
+    window.removeEventListener('pointermove', onMove);
+    window.removeEventListener('pointerup', onUp);
+    window.removeEventListener('pointercancel', onCancel);
+    row.classList.remove('is-dragging');
+    clearMark();
+    if (planDrag === current) planDrag = null;
+  };
+  const onMove = (moveEvent) => {
+    const el = document.elementFromPoint(moveEvent.clientX, moveEvent.clientY);
+    const target = el?.closest?.('.plan-row');
+    if (!target) return;
+    if (target === row || target.dataset.productId === String(sourceId)) {
+      clearMark();
+      drop = null;
+      return;
+    }
+    clearMark();
+    const rect = target.getBoundingClientRect();
+    const position = moveEvent.clientY >= rect.top + rect.height / 2 ? 'after' : 'before';
+    target.classList.add(position === 'after' ? 'is-drop-after' : 'is-drop-before');
+    marked = target;
+    drop = { id: Number(target.dataset.productId), position };
+  };
+  const finish = (commit) => {
+    const next = drop;
+    cleanup();
+    if (commit && next) actions.move?.(sourceId, next.id, next.position);
+  };
+  const onUp = () => finish(true);
+  const onCancel = () => finish(false);
+  const current = { cleanup };
+  planDrag = current;
+  row.classList.add('is-dragging');
+  window.addEventListener('pointermove', onMove);
+  window.addEventListener('pointerup', onUp);
+  window.addEventListener('pointercancel', onCancel);
+}
+
+/** 左侧的生产清单：每个成品一行，可以拖拽调整顺序、改数量、移除，点名称在工艺树里查看它。 */
 export function renderPlan(state, actions) {
   const box = document.getElementById('plan');
   const rows = state.products.map((p) => {
@@ -118,7 +222,18 @@ export function renderPlan(state, actions) {
     const unitVolume = Number(state.nodes[p.id]?.vol) || 0;
     return h(
       'div',
-      { class: `plan-row${active ? ' is-active' : ''}` },
+      { class: `plan-row${active ? ' is-active' : ''}`, dataset: { productId: String(p.id) } },
+      h(
+        'span',
+        {
+          class: 'plan-drag-handle',
+          title: '拖拽调整生产清单顺序',
+          'aria-label': '拖拽调整生产清单顺序',
+          role: 'button',
+          onpointerdown: (event) => startPlanDrag(event, p.id, actions),
+        },
+        '⋮⋮',
+      ),
       h(
         'div',
         { class: 'plan-info' },
@@ -133,6 +248,22 @@ export function renderPlan(state, actions) {
   });
   const names = state.result?.products ?? [];
   const totalVolume = state.products.reduce((sum, p) => sum + (Number(state.nodes[p.id]?.vol) || 0) * p.qty, 0);
+  const collapsed = !!state.collapsed?.plan;
+  const bodyNodes = collapsed
+    ? [h('p', { class: 'hint plan-empty' }, `已折叠 ${state.products.length} 个成品（仍参与计算，点“展开”修改数量或移除）。`)]
+    : [
+        rows.length ? null : h('p', { class: 'hint plan-empty' }, '生产清单为空，用顶部搜索框添加成品。'),
+        ...rows,
+        state.products.length
+          ? h(
+              'div',
+              { class: 'plan-total' },
+              '本批总体积 ',
+              h('b', { class: 'plan-total-vol' }, fmtVol(totalVolume)),
+              names.length > 1 ? [' · 合计利润 ', h('b', { class: state.result.summary.profit >= 0 ? 'pos' : 'neg' }, fmtIsk(state.result.summary.profit))] : null,
+            )
+          : null,
+      ];
   // 注意 replaceChildren 会把 null 渲染成文字，先过滤掉
   box.replaceChildren(
     ...[
@@ -143,21 +274,16 @@ export function renderPlan(state, actions) {
         h(
           'span',
           { class: 'plan-head-actions' },
-          h('span', { class: 'muted' }, '用顶部搜索框添加成品'),
+          h('span', { class: 'muted' }, collapsed ? `已折叠 · ${state.products.length} 个成品` : '用顶部搜索框添加成品'),
           h('button', { type: 'button', class: 'btn btn-sm plan-clear', title: '移除生产清单里的全部成品', disabled: state.products.length === 0, onclick: () => actions.clear() }, '清空'),
+          h(
+            'button',
+            { type: 'button', class: 'btn btn-sm', title: collapsed ? '展开生产清单' : '折叠生产清单', 'aria-expanded': collapsed ? 'false' : 'true', onclick: () => actions.toggleCollapse?.() },
+            collapsed ? '展开' : '收起',
+          ),
         ),
       ),
-      rows.length ? null : h('p', { class: 'hint plan-empty' }, '生产清单为空，用顶部搜索框添加成品。'),
-      ...rows,
-      state.products.length
-        ? h(
-            'div',
-            { class: 'plan-total' },
-            '本批总体积 ',
-            h('b', { class: 'plan-total-vol' }, fmtVol(totalVolume)),
-            names.length > 1 ? [' · 合计利润 ', h('b', { class: state.result.summary.profit >= 0 ? 'pos' : 'neg' }, fmtIsk(state.result.summary.profit))] : null,
-          )
-        : null,
+      ...bodyNodes,
     ].filter((node) => node != null),
   );
 }

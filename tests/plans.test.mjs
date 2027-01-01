@@ -58,6 +58,14 @@ test('逐行选择只保留已知字段与合法 kind', () => {
   });
 });
 
+test('逐行选择保留蓝图 ME / TE 覆盖：只含 me / te 的条目也保留，越界的截到边界，非法值丢弃', () => {
+  assert.deepEqual(normalizeDecisions({ 34: { me: 4 }, 35: { te: 99, me: -3 }, 36: { me: 'x' }, 37: { kind: 'make', me: 2.6 } }), {
+    34: { me: 4 },
+    35: { te: 20, me: 0 },
+    37: { kind: 'make', me: 3 },
+  });
+});
+
 test('方案数据校验：坏字段回退默认值，不抛错', () => {
   const normalized = normalizePlanData(
     {

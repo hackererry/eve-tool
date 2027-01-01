@@ -338,7 +338,8 @@ export async function importSde({ force = false, checkOnly = false, logger = log
       r.groupID == null ? null : asInt(r.groupID),
       r.marketGroupID == null ? null : asInt(r.marketGroupID),
       asInt(r.portionSize) || 1,
-      typeof r.volume === 'number' ? r.volume : 0,
+      // 体积统一用打包后的体积（舰船的 volume 是组装后的体积，打包运输用 packagedVolume）
+      typeof r.packagedVolume === 'number' && r.packagedVolume > 0 ? r.packagedVolume : typeof r.volume === 'number' ? r.volume : 0,
       r.metaGroupID == null ? null : asInt(r.metaGroupID),
       asInt(r.techLevel) || 0,
       published,
@@ -402,9 +403,9 @@ export async function importSde({ force = false, checkOnly = false, logger = log
     const cls = classify(srcId);
     let kind = oreKinds[cls] ?? null;
     if (!kind && src[0].startsWith('Unrefined ')) kind = 'unrefined'; // 未精炼的反应中间物（如“粗糙的铁磁流体”）
-    // 已停产的“聚合压缩矿石”（1 单位代表一批）市面上几乎绝迹，不作为提炼原料
-    if (kind === 'ore' && src[0].startsWith('Batch Compressed ')) return;
     if (!kind) return;
+    // 矿石只保留高密度（压缩）版本；未精炼中间物不受此限制
+    if (kind !== 'unrefined' && !/^Compressed\b/i.test(src[0]) && !/^(高密度|压缩)/.test(src[1] ?? '')) return;
     const dg = dogma[srcId] ?? {};
     reprocess[srcId] = {
       b: src[4],

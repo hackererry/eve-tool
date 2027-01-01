@@ -22,7 +22,7 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { fmtDuration, fmtIsk, fmtPct, fmtQty, fmtUnit } from '../web/format.js';
 import { calculate } from '../web/engine.js';
-import { defaultCharacter, estimateFill, robustPrice } from '../web/rules.js';
+import { defaultCharacter, robustPrice, volumeLimits } from '../web/rules.js';
 import { planSchedule } from '../web/schedule.js';
 import { HUBS, MarketDataService } from '../src/prices.mjs';
 import { Sde } from '../src/sde.mjs';
@@ -106,8 +106,11 @@ async function main() {
   const reprocess = sde.reprocessTable();
   // 除工艺树里的物品外，所有可提炼的原料（矿石 / 冰矿 / 卫星矿石）也需要价格，供规划提炼方案
   const ids = [...Object.keys(graph.nodes), ...Object.keys(reprocess.entries)].map(Number);
+  const oreIds = Object.entries(reprocess.entries)
+    .filter(([, entry]) => entry.k !== 'unrefined')
+    .map(([id]) => Number(id));
   const t0 = Date.now();
-  const [prices, adjusted, index] = await Promise.all([market.prices(hub, ids), market.adjustedPrices(), market.indicesFor(hub.systemId)]);
+  const [prices, adjusted, index, volumes] = await Promise.all([market.prices(hub, ids), market.adjustedPrices(), market.indicesFor(hub.systemId), market.volumes(hub, oreIds)]);
   const fetchedMs = Date.now() - t0;
 
   // 全流程自制 = 中间产物全部自制，矿物类产物仍按市价采购；--refine 可改为买原料自行提炼
@@ -121,10 +124,9 @@ async function main() {
     filters: sde.industry.filters,
     decryptors: sde.industry.decryptors,
     priceOf: (typeId, side) => prices.prices[typeId]?.[side] ?? null,
-    fillPriceOf: (typeId, side, qty) => estimateFill(prices.prices[typeId], side, qty),
     robustPriceOf: (typeId, side) => robustPrice(prices.prices[typeId], side),
-    volumeOf: (typeId, side) => prices.prices[typeId]?.[side === 'sell' ? 'sellVol' : 'buyVol'] ?? null,
     adjustedOf: (typeId) => adjusted.data[typeId] ?? null,
+    volumeOf: (typeId) => volumes.volumes[typeId] ?? null,
     settings: { qty, mode, refineSource: { ore: source, ice: source, moon: source }, costIndex: index.indices },
   });
   const s = result.summary;
@@ -161,21 +163,38 @@ async function main() {
   if (result.purchases.length > options.limit) out.push(`  … 另有 ${result.purchases.length - options.limit} 种`);
 
   for (const [family, plan] of Object.entries(result.refinePlans)) {
-    out.push(`\n${plan.informational ? '参考：若自行提炼' : '提炼方案'} ${family}: 提炼率 ${fmtPct(result.refineYield, 1)}，原料成本 ${fmtIsk(plan.oreCost, { compact: false })}，盈余抵扣 ${fmtIsk(plan.surplusCredit, { compact: false })}，净成本 ${fmtIsk(plan.netCost, { compact: false })}${plan.converged ? '' : '（未完全收敛）'}`);
+    out.push(`\n${plan.informational ? '参考：若自行提炼' : '提炼方案'} ${family}: 提炼率 ${fmtPct(result.refineYield, 1)}，原料成本 ${fmtIsk(plan.oreCost, { compact: false })}，盈余抵扣 ${fmtIsk(plan.surplusCredit, { compact: false })}，净成本 ${fmtIsk(plan.netCost, { compact: false })}${(plan.purchaseCost ?? 0) > 0 ? `，缺口直接购买 ${fmtIsk(plan.purchaseCost, { compact: false })}` : ''}${plan.converged ? '' : '（未完全收敛）'}`);
     for (const m of plan.materials) {
-      out.push(`  ${sde.name(m.id).padEnd(22)} 需求 ${fmtQty(m.demand).padStart(12)}  产量 ${fmtQty(m.produced).padStart(12)}  单位成本 ${fmtUnit(m.unit).padStart(10)}  市价 ${fmtUnit(result.helpers.buyUnit(m.id)).padStart(10)}  用 ${reprocess.entries[m.srcId]?.n ?? m.srcId} × ${fmtQty(m.batches)} 批`);
+      const unmet = (plan.unmet ?? []).some((item) => item.id === m.id);
+      out.push(`  ${sde.name(m.id).padEnd(22)} 需求 ${fmtQty(m.demand).padStart(12)}  产量 ${fmtQty(m.produced).padStart(12)}${m.shortfall > 0 ? `  直接购买 ${unmet ? '买不到' : fmtQty(m.shortfall).padStart(12)}` : ''}  单位成本 ${fmtUnit(m.unit).padStart(10)}  市价 ${fmtUnit(result.helpers.buyUnit(m.id)).padStart(10)}  用 ${reprocess.entries[m.srcId]?.n ?? m.srcId} × ${fmtQty(m.batches)} 批`);
     }
   }
   if (result.missing.length) out.push(`\n没有市场价格的物品: ${result.missing.slice(0, 20).map((id) => sde.name(id)).join(', ')}${result.missing.length > 20 ? ' …' : ''}`);
-  if (s.thinPurchases.length) {
-    out.push('\n采购量超过卖方挂单量（实际采购价会更高）: ');
-    for (const t of s.thinPurchases.slice(0, 15)) out.push(`  ${sde.name(t.id).padEnd(28)} 需要 ${fmtQty(t.qty).padStart(12)}  卖方挂单 ${fmtQty(t.volume).padStart(12)}`);
-  }
-  if (s.thinMarket.length) {
-    out.push('\n抵扣数量超过买方挂单量（实际抵扣会低于买一价）: ');
-    for (const t of s.thinMarket.slice(0, 15)) out.push(`  ${sde.name(t.id).padEnd(28)} 抵扣 ${fmtQty(t.qty).padStart(12)}  买方挂单 ${fmtQty(t.volume).padStart(12)}`);
-  }
 
+  const limits = volumeLimits(result.settings);
+  for (const [family, plan] of Object.entries(result.refinePlans)) {
+    if (!plan || plan.informational) continue;
+    const excludedBy = (reason) => (plan.excludedOres ?? []).filter((item) => item.reason === reason).length;
+    const statusText =
+      plan.volumeStatus === 'strict'
+        ? `已按成交量约束(<${limits.strictDays}天)`
+        : plan.volumeStatus === 'relaxed'
+          ? `已放宽到${limits.maxDays}天以内`
+          : plan.volumeStatus === 'supplement'
+            ? `${limits.maxDays}天内可买的矿石不够提炼，缺口已改为直接购买`
+            : '';
+    if (statusText) {
+      const excluded = plan.excludedOres?.length
+        ? `，已剔除 ${plan.excludedOres.length} 种矿石（无成交 ${excludedBy('noVolume')}、采购超过 ${limits.maxDays} 天 ${excludedBy('overMax')}、近 30 天低成交天数达到 ${limits.lowDays} ${excludedBy('unstable')}）`
+        : '';
+      out.push(`提炼[${family}] 成交量约束: ${statusText}${excluded}`);
+    }
+    for (const ore of (plan.ores ?? []).slice(0, 8)) {
+      const days = ore.days != null ? (Number.isFinite(ore.days) ? `${ore.days.toFixed(1)} 天` : '∞') : '—';
+      const lowDays = ore.lowDays == null ? '—' : `低于均值${limits.lowPercent}% ${ore.lowDays} 天`;
+      out.push(`  ${sde.name(ore.srcId).padEnd(32)} 批数 ${fmtQty(ore.batches).padStart(10)}  7日均量 ${fmtQty(ore.avg7 ?? 0).padStart(12)}  30日均量 ${fmtQty(ore.avg30 ?? 0).padStart(12)}  ${lowDays}  采购 ${days}`);
+    }
+  }
   if (options.tree) {
     out.push('\n工艺树:');
     const print = (node, depth) => {

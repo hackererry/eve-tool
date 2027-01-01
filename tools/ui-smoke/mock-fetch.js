@@ -41,6 +41,14 @@
       for (const id of url.searchParams.get('ids').split(',')) if (mock.meta.__types[id]) out[id] = mock.meta.__types[id];
       return answer(200, out);
     }
+    if (route === 'GET /api/volumes') {
+      const volumes = {};
+      // 成交量给得足够大：每种矿石都在 7 天内买齐，每天成交量相同（没有低成交日）
+      for (const id of (url.searchParams.get('ids') ?? '').split(',').filter(Boolean)) {
+        volumes[id] = { avg7: 1e12, avg30: 1e12, lastDate: '2026-12-28', days: Array(30).fill(1e12), windowEnd: '2026-12-28', stale: false };
+      }
+      return answer(200, { volumes, asOf: '2026-12-28', missing: [], stale: false });
+    }
     if (route === 'GET /api/prices') {
       const prices = {};
       const adjusted = {};

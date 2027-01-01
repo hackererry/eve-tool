@@ -5,7 +5,7 @@ import test from 'node:test';
 import { HUBS, MarketDataService, trustworthyPrice } from '../src/prices.mjs';
 import { Sde, CLASS_LABELS } from '../src/sde.mjs';
 import { calculate } from '../web/engine.js';
-import { estimateFill, robustPrice } from '../web/rules.js';
+import { robustPrice } from '../web/rules.js';
 
 const DATA_DIR = new URL('../data/sde/', import.meta.url);
 const skipReason = existsSync(new URL('meta.json', DATA_DIR)) ? false : '尚未导入 SDE 数据，先运行 npm run import';
@@ -115,7 +115,8 @@ test('地精灵 II（T2）：发明成本、反应链、卫星材料与数据核
   const refined = run(2456, { qty: 10, mode: 'make', refineSource: { ore: 'buy', ice: 'buy', moon: 'refine' } });
   assert.equal(refined.refinePlans.moon.informational, false);
   assert.ok(refined.purchases.some((p) => p.cls === 'moon_ore'));
-  assert.ok(refined.summary.breakdown.refine > 0);
+  assert.ok(refined.refinePlans.moon.oreCost > 0);
+  assert.ok(refined.summary.breakdown.refine >= 0);
 });
 
 test('氦燃料块：全流程自制会用到冰矿产物与行星原料', { skip: skipReason }, () => {
@@ -144,15 +145,19 @@ test('高级卫星材料（费米冷凝物）：反应链一直连到卫星原�
 
 test('提炼来源表：矿石 / 冰矿 / 卫星矿石 / 未精炼中间物', { skip: skipReason }, () => {
   const table = sde.reprocessTable();
-  assert.equal(table.entries[1230].m[0][0], 34); // 凡晶石 → 三钛合金
-  assert.equal(table.entries[1230].b, 100);
-  assert.equal(table.entries[16264].k, 'ice'); // 蓝冰矿
-  assert.equal(table.entries[16264].b, 1);
+  assert.equal(table.entries[62516].m[0][0], 34); // 高密度凡晶石 → 三钛合金
+  assert.equal(table.entries[62516].b, 100);
+  assert.equal(table.entries[28433].k, 'ice'); // 高密度蓝冰矿
+  assert.equal(table.entries[28433].b, 1);
+  // 非压缩矿石不再保留
+  assert.equal(table.entries[1230], undefined);
+  assert.equal(table.entries[16264], undefined);
+  assert.equal(Object.values(table.entries).some((e) => e.k !== 'unrefined' && !/^Compressed\b/i.test(e.n)), false);
   const kinds = new Set(Object.values(table.entries).map((e) => e.k));
   for (const kind of ['ore', 'ice', 'moon', 'unrefined']) assert.ok(kinds.has(kind), `缺少 ${kind}`);
   // 已停产的聚合压缩矿石不作为原料
   assert.ok(!Object.values(table.entries).some((e) => e.n.startsWith('Batch Compressed ')));
-  assert.deepEqual(table.sources[34].includes(1230), true);
+  assert.deepEqual(table.sources[34].includes(62516), true);
   // 提炼产物名称（包括不在工艺树里的副产品）随表一起下发，供前端显示
   assert.deepEqual(table.names[34], ['Tritanium', '三钛合金']);
   assert.ok(table.names[16637], 'Tungsten 等副产品也应有名称');
@@ -179,8 +184,7 @@ test('价格可信度：最低卖价明显偏低时改用 5% 分位价', () => {
   assert.deepEqual(trustworthyPrice(10000, 100, 1.25), { price: 100, adjusted: true }); // 一单位的天价买单
   assert.equal(MarketDataService.makeEntry({ sell: 0, sellP5: 0, buy: 0, buyP95: 0 }, 0), null);
   const entry = MarketDataService.makeEntry({ sell: '100', sellP5: '101', sellWavg: '150', buy: '90', buyP95: '89', buyWavg: '60', sellVol: '1000', buyVol: '500' }, 123);
-  assert.deepEqual(entry, { sell: 100, buy: 90, sellP5: 101, buyP95: 89, sellWavg: 150, buyWavg: 60, sellVol: 1000, buyVol: 500, sellAdjusted: false, buyAdjusted: false, expiresAt: 123 });
+  assert.deepEqual(entry, { sell: 100, buy: 90, sellP5: 101, buyP95: 89, sellAdjusted: false, buyAdjusted: false, expiresAt: 123 });
   assert.equal(robustPrice(entry, 'buy'), 89);
   assert.equal(robustPrice({ buy: 90 }, 'buy'), 90);
-  near(estimateFill(entry, 'sell', 1000), 150);
 });

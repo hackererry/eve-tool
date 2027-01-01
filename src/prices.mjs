@@ -29,6 +29,25 @@ const MARKET_PRICE_TTL = { fallback: 60 * 60_000, min: 30 * 60_000, max: 6 * 3_6
 const ADJUSTED_PRICE_TTL = { fallback: 24 * 3_600_000, min: 6 * 3_600_000, max: 7 * 24 * 3_600_000 };
 /** 星系成本指数：至少 30 分钟，最多 24 小时，默认 1 小时 */
 const COST_INDEX_TTL = { fallback: 60 * 60_000, min: 30 * 60_000, max: 24 * 3_600_000 };
+/**
+ * 市场历史（成交历史）按天缓存：成交历史每天才更新一次（ESI 在每天维护后发布前一天的成交），
+ * 所以条目一整天有效，只有 ESI 发布了新的一天才整批重拉。
+ */
+/** 统计窗口：最近这么多个完整天 */
+const VOLUME_WINDOW_DAYS = 30;
+/** 用三钛合金的成交历史探测 ESI 是否发布了新的一天：每个有市场的星域它每天都有成交 */
+const VOLUME_PROBE_TYPE = 34;
+/** 探测结果在这段时间内复用，期间打开页面、增删成品都不请求 ESI */
+const VOLUME_PROBE_INTERVAL_MS = 15 * 60_000;
+/**
+ * 整批重拉时有的矿石到了新的一天、有的没到（ESI 各节点发布时间有先后）：
+ * 之前天天有成交、这次却没到的矿石，隔这么久再核对一次，最多核对这么多次。
+ */
+const VOLUME_RECHECK_DELAY_MS = 20 * 60_000;
+const VOLUME_RECHECK_LIMIT = 3;
+const DAY_MS = 86_400_000;
+/** 超过这么多天没再取用过的成交历史条目从缓存文件里删除 */
+const VOLUME_KEEP_MS = 7 * DAY_MS;
 const COST_ACTIVITIES = ['manufacturing', 'reaction', 'invention', 'copying'];
 /** 最低卖价低于 5% 分位价的这个比例时，视为异常挂单。 */
 const SELL_JUNK_RATIO = 0.8;
@@ -150,14 +169,91 @@ export async function fuzzworkAggregates(hub, ids, { concurrency = 3, delayMs = 
   return out;
 }
 
+
+/** 成交历史窗口的最后一天：默认昨天；指定的日期更早时按指定的算（当天还没过完，不会取到昨天之后）。 */
+function volumeWindowEndMs(endDate, nowMs) {
+  const todayUtc = new Date(nowMs).toISOString().slice(0, 10);
+  const yesterday = Date.parse(`${todayUtc}T00:00:00Z`) - DAY_MS;
+  const wanted = Date.parse(`${endDate}T00:00:00Z`);
+  return Number.isFinite(wanted) && wanted < yesterday ? wanted : yesterday;
+}
+
+/**
+ * 由 ESI 市场历史日线计算最近 7 天 / 30 天的日均成交量，并给出这 30 天每天的成交量（排除今天，缺日计 0）。
+ * ESI 要到每天维护之后才发布前一天的成交：调用方应传入该星域已发布的最新一天（见 latestPublishedDate），
+ * 否则还没发布的那天会被当成 0 成交，日均量偏低、低成交天数偏多。
+ * @param {Array<{date:string, volume:number}>} rows
+ * @param {number} nowMs
+ * @param {string|null} [endDate] 窗口的最后一天（YYYY-MM-DD）；不传或超过昨天时按昨天算
+ * @returns {{avg7:number, avg30:number, lastDate:string|null, days:number[], windowEnd:string}} days 是窗口内每天的成交量，从旧到新
+ */
+export function dailyVolumeAverages(rows, nowMs = Date.now(), endDate = null) {
+  const endMs = volumeWindowEndMs(endDate, nowMs);
+  const days = new Array(VOLUME_WINDOW_DAYS).fill(0);
+  let lastDate = null;
+  // 30 日成交量加权均价（ESI 的 average 是每天的成交量加权均价）
+  let priceValue = 0;
+  let priceVolume = 0;
+  for (const row of Array.isArray(rows) ? rows : []) {
+    if (typeof row?.date !== 'string') continue;
+    const ms = Date.parse(`${row.date}T00:00:00Z`);
+    if (!Number.isFinite(ms)) continue;
+    const offset = Math.round((endMs - ms) / DAY_MS);
+    const volume = Number(row.volume);
+    if (offset >= 0 && offset < VOLUME_WINDOW_DAYS && Number.isFinite(volume) && volume > 0) {
+      days[VOLUME_WINDOW_DAYS - 1 - offset] += volume;
+      const average = Number(row.average);
+      if (Number.isFinite(average) && average > 0) {
+        priceValue += average * volume;
+        priceVolume += volume;
+      }
+    }
+    if (ms <= endMs && (!lastDate || row.date > lastDate)) lastDate = row.date;
+  }
+  const mean = (list) => list.reduce((sum, value) => sum + value, 0) / list.length;
+  return {
+    avg7: mean(days.slice(-7)),
+    avg30: mean(days),
+    lastDate,
+    days,
+    windowEnd: new Date(endMs).toISOString().slice(0, 10),
+    avgPrice30: priceVolume > 0 ? priceValue / priceVolume : null,
+  };
+}
+
+/**
+ * ESI 已发布的最新一天：日线里不超过昨天的最大日期。没有数据时返回 null。
+ * @param {Array<{date:string}>} rows
+ * @param {number} nowMs
+ */
+export function latestPublishedDate(rows, nowMs = Date.now()) {
+  const todayUtc = new Date(nowMs).toISOString().slice(0, 10);
+  let latest = null;
+  for (const row of Array.isArray(rows) ? rows : []) {
+    if (typeof row?.date !== 'string' || row.date >= todayUtc) continue;
+    if (!latest || row.date > latest) latest = row.date;
+  }
+  return latest;
+}
+
 export class MarketDataService {
-  constructor({ cacheDir }) {
+  /** now 返回当前时间戳，默认取系统时间；测试里可以换成可控的时钟 */
+  constructor({ cacheDir, now = Date.now } = {}) {
     this.cacheDir = cacheDir;
+    this.now = now;
     /** stationId -> Map<typeId, entry>；entry 见 makeEntry() */
     this.pricesByStation = new Map();
     this.inflight = new Map();
     this.adjusted = null;
     this.indices = null;
+    this.adjustedInflight = null;
+    this.indicesInflight = null;
+    /** regionId -> { latestDate, store: Map<typeId, entry> }；latestDate 是该星域成交历史的窗口末尾（ESI 已发布的最新一天），entry 见 volumes() */
+    this.volumesByRegion = new Map();
+    this.volumeInflight = new Map();
+    /** regionId -> { at, date }：最近一次探测的结果与时间 */
+    this.volumeProbe = new Map();
+    this.volumeProbeInflight = new Map();
   }
 
   cacheFile(name) {
@@ -203,8 +299,9 @@ export class MarketDataService {
   async prices(hub, ids, { refresh = false } = {}) {
     const unique = [...new Set(ids.map(Number).filter(Number.isInteger))].sort((a, b) => a - b);
     const key = `${hub.stationId}`;
-    // 同一空间站的并发请求合并，避免重复抓取
-    if (this.inflight.has(key)) await this.inflight.get(key);
+    // 同一空间站的并发请求合并，避免重复抓取；被等待的那次失败不连累等待者，
+    // 等待结束后按自己需要的物品重新判断（自己有缓存就直接用，没缓存再自己拉）
+    if (this.inflight.has(key)) await this.inflight.get(key).catch(() => {});
     const store = this.loadStation(hub.stationId);
     const now = Date.now();
     const needed = unique.filter((id) => refresh || !(store.get(id)?.expiresAt > now));
@@ -218,7 +315,7 @@ export class MarketDataService {
           for (const id of needed) {
             if (fetched.has(id)) store.set(id, fetched.get(id));
             // 上游没有这种物品的挂单：记一个空条目，避免每次请求都重复查询
-            else store.set(id, { sell: null, buy: null, sellVol: null, buyVol: null, sellAdjusted: false, buyAdjusted: false, expiresAt: Date.now() + NO_DATA_TTL_MS });
+            else store.set(id, { sell: null, buy: null, sellAdjusted: false, buyAdjusted: false, expiresAt: Date.now() + NO_DATA_TTL_MS });
           }
           this.persistStation(hub.stationId, store);
         } catch (err) {
@@ -245,7 +342,7 @@ export class MarketDataService {
       }
       const expired = !(entry.expiresAt > now);
       if (entry.sell == null && entry.buy == null) missing.push(id);
-      prices[id] = { ...entry, stale: expired };
+      prices[id] = { sell: entry.sell, buy: entry.buy, sellP5: entry.sellP5, buyP95: entry.buyP95, sellAdjusted: entry.sellAdjusted, buyAdjusted: entry.buyAdjusted, expiresAt: entry.expiresAt, stale: expired };
     }
     return { provider, stale, prices, missing };
   }
@@ -259,6 +356,175 @@ export class MarketDataService {
       else store.delete(id);
     }
     this.writeCache(`prices-${stationId}.json`, { stationId, prices });
+  }
+
+  // ---- 成交历史（7 / 30 日日均成交量与最近 30 天的每日成交量，按天缓存） ----------------------
+
+  loadVolumes(regionId) {
+    if (!this.volumesByRegion.has(regionId)) {
+      const cached = this.readCache(`volumes-${regionId}.json`);
+      const region = { latestDate: cached?.latestDate ?? null, store: new Map() };
+      if (cached?.volumes) {
+        for (const [id, entry] of Object.entries(cached.volumes)) region.store.set(Number(id), entry);
+      }
+      this.volumesByRegion.set(regionId, region);
+    }
+    return this.volumesByRegion.get(regionId);
+  }
+
+  persistVolumes(regionId, region) {
+    const volumes = {};
+    const now = this.now();
+    for (const [id, entry] of region.store) {
+      // 超过 7 天没再取用过的条目从缓存文件删除
+      if (entry.fetchedAt > now - VOLUME_KEEP_MS) volumes[id] = entry;
+      else region.store.delete(id);
+    }
+    this.writeCache(`volumes-${regionId}.json`, { regionId, latestDate: region.latestDate, volumes });
+  }
+
+  /** 一种物品在某星域的成交历史日线；没有任何历史（404）时返回空数组。 */
+  async fetchHistoryRows(regionId, typeId) {
+    const res = await get(`${ESI}/markets/${regionId}/history/?type_id=${typeId}`, { timeout: 30_000 });
+    if (res.status === 404) return [];
+    const body = await res.json();
+    return Array.isArray(body) ? body : [];
+  }
+
+  /**
+   * ESI 在某星域已发布的最新一天：用三钛合金的成交历史探测（每个有市场的星域它每天都有成交）。
+   * 探测结果在 VOLUME_PROBE_INTERVAL_MS 内复用，同一星域并发的探测合并成一次；force 为 true 时不复用。
+   * 探测失败时返回 null：不知道有没有新的一天，调用方沿用缓存。
+   */
+  probeVolumeDate(regionId, { force = false } = {}) {
+    const memo = this.volumeProbe.get(regionId);
+    if (!force && memo && this.now() - memo.at < VOLUME_PROBE_INTERVAL_MS) return Promise.resolve(memo.date);
+    if (this.volumeProbeInflight.has(regionId)) return this.volumeProbeInflight.get(regionId);
+    const run = (async () => {
+      let date = null;
+      try {
+        date = latestPublishedDate(await this.fetchHistoryRows(regionId, VOLUME_PROBE_TYPE), this.now());
+      } catch {
+        /* 探测失败：沿用缓存，不触发整批重拉 */
+      }
+      this.volumeProbe.set(regionId, { at: this.now(), date });
+      return date;
+    })().finally(() => this.volumeProbeInflight.delete(regionId));
+    this.volumeProbeInflight.set(regionId, run);
+    return run;
+  }
+
+  /**
+   * 成交历史的缓存条目是否需要重拉。按天缓存：不看过了几小时，只在下列情形才重拉
+   *   - 没有最近 30 天的每日成交量（旧格式的条目）；
+   *   - 计算时的窗口末尾不是星域当前的窗口末尾（ESI 发布了新的一天，旧数据整批失效）；
+   *   - 处于“待核对”状态（见 volumeRecheck）且核对时间已到。
+   */
+  volumeEntryDue(entry, latestDate, now) {
+    if (!entry || !Array.isArray(entry.days) || entry.days.length !== VOLUME_WINDOW_DAYS) return true;
+    if (latestDate && entry.windowEnd !== latestDate) return true;
+    return entry.rechecks > 0 && entry.recheckAt > 0 && entry.recheckAt <= now;
+  }
+
+  /**
+   * 整批重拉时有的矿石到了新的一天、有的没到：多半是 ESI 各节点发布时间有先后（同一天里不同请求拿到的最后日期不一样）。
+   * 之前天天有成交到窗口末尾、这次却没到的矿石，稍后再核对一次（最多 VOLUME_RECHECK_LIMIT 次），
+   * 避免把还没发布的那天当成 0 成交缓存一整天。
+   */
+  volumeRecheck(prev, stats, latestDate, now) {
+    const tradedOnLatestDay = stats.lastDate != null && stats.lastDate === latestDate;
+    const liquidBefore = !!prev?.windowEnd && (prev.lastDate === prev.windowEnd || prev.rechecks > 0);
+    if (!latestDate || tradedOnLatestDay || !liquidBefore) return { rechecks: 0, recheckAt: 0 };
+    const rechecks = Math.min((prev.rechecks ?? 0) + 1, VOLUME_RECHECK_LIMIT);
+    return { rechecks, recheckAt: rechecks < VOLUME_RECHECK_LIMIT ? now + VOLUME_RECHECK_DELAY_MS : 0 };
+  }
+
+  /**
+   * 取得一组物品在某星域最近 7 / 30 天的日均成交量，以及最近 30 天每天的成交量（ESI 市场历史）。
+   *
+   * 成交历史按天缓存：先用一次探测请求看 ESI 是否发布了新的一天，只有发布了才把失效的条目整批重拉。
+   * 探测结果 15 分钟内复用，所以平时打开页面、增删成品都不会请求 ESI；还没缓存的矿石总是会补齐。
+   * 缓存条目：{ avg7, avg30, lastDate, days, windowEnd, fetchedAt, rechecks?, recheckAt? }
+   *
+   * @param {{refresh?:boolean, check?:boolean}} options refresh 不探测、强制重拉全部；check 跳过探测缓存、立即探测
+   * @returns {Promise<{volumes:Record<number,{avg7:number,avg30:number,lastDate:string|null,days:number[]|null,windowEnd:string|null,stale:boolean}>, asOf:string|null, missing:number[], stale:boolean}>}
+   *   asOf 是该星域成交历史的窗口末尾（ESI 已发布的最新一天）
+   */
+  async volumes(hub, ids, { refresh = false, check = false } = {}) {
+    const regionId = hub.regionId;
+    const unique = [...new Set(ids.map(Number).filter(Number.isInteger))].sort((a, b) => a - b);
+    const region = this.loadVolumes(regionId);
+    // 探测之前先等同一星域正在进行的补齐，避免它拿着旧的窗口末尾算出“全都需要重拉”
+    if (this.volumeInflight.has(regionId)) await this.volumeInflight.get(regionId);
+    let latest = region.latestDate;
+    if (!refresh) {
+      const probed = await this.probeVolumeDate(regionId, { force: check });
+      if (probed && (!latest || probed > latest)) latest = probed;
+    }
+    // 探测期间可能有别的请求刚好完成了补齐：再等一次，并采用较新的窗口末尾
+    if (this.volumeInflight.has(regionId)) await this.volumeInflight.get(regionId);
+    if (region.latestDate && (!latest || region.latestDate > latest)) latest = region.latestDate;
+    const needed = unique.filter((id) => refresh || this.volumeEntryDue(region.store.get(id), latest, this.now()));
+    let allFailed = false;
+    if (needed.length) {
+      const run = (async () => {
+        let failures = 0;
+        const fetched = new Map(); // typeId -> 原始日线
+        await pool(needed, 8, async (id) => {
+          try {
+            fetched.set(id, await this.fetchHistoryRows(regionId, id));
+          } catch {
+            failures++;
+          }
+        });
+        // 窗口末尾：ESI 已发布的最新一天 = 探测结果与这批日线里不超过昨天的最大日期，只进不退
+        const now = this.now();
+        for (const rows of fetched.values()) {
+          const date = latestPublishedDate(rows, now);
+          if (date && (!latest || date > latest)) latest = date;
+        }
+        for (const [id, rows] of fetched) {
+          const stats = dailyVolumeAverages(rows, now, latest);
+          region.store.set(id, { ...stats, fetchedAt: now, ...this.volumeRecheck(region.store.get(id), stats, latest, now) });
+        }
+        if (failures < needed.length) {
+          region.latestDate = latest;
+          this.persistVolumes(regionId, region);
+        }
+        return failures === needed.length;
+      })();
+      this.volumeInflight.set(regionId, run);
+      try {
+        allFailed = await run;
+      } finally {
+        this.volumeInflight.delete(regionId);
+      }
+    }
+    const volumes = {};
+    const missing = [];
+    const now = this.now();
+    let stale = allFailed;
+    for (const id of unique) {
+      const entry = region.store.get(id);
+      if (!entry) {
+        missing.push(id);
+        continue;
+      }
+      // stale：需要重拉却没拉成，或者还在等核对（这种矿石可能还没拿到新的一天）
+      const waiting = entry.rechecks > 0 && entry.recheckAt > 0;
+      const staleEntry = this.volumeEntryDue(entry, latest, now) || waiting;
+      if (staleEntry) stale = true;
+      volumes[id] = {
+        avg7: entry.avg7,
+        avg30: entry.avg30,
+        lastDate: entry.lastDate ?? null,
+        days: Array.isArray(entry.days) ? entry.days : null,
+        windowEnd: entry.windowEnd ?? null,
+        avgPrice30: Number.isFinite(entry.avgPrice30) ? entry.avgPrice30 : null,
+        stale: staleEntry,
+      };
+    }
+    return { volumes, asOf: latest ?? null, missing, stale };
   }
 
   async fetchPrices(hub, ids) {
@@ -275,10 +541,10 @@ export class MarketDataService {
 
   /**
    * 一个物品在某个空间站的价格。
-   * sell / buy 是最优价（最低卖价 / 最高买价），*P5 是 5% 分位价，*Wavg 是全部挂单的加权均价，
-   * 后两者用于数量较大时估计实际成交价（见 web/rules.js 的 estimateFill / robustPrice）。
+   * sell / buy 是最优价（最低卖价 / 最高买价），sellP5 / buyP95 是 5% 分位价（用于过滤异常挂单与保守估值）。
+   * 不保存挂单量等深度数据。
    */
-  static makeEntry({ sell, sellP5, sellWavg, buy, buyP95, buyWavg, sellVol, buyVol }, expiresAt) {
+  static makeEntry({ sell, sellP5, buy, buyP95 }, expiresAt) {
     const sellTrust = trustworthyPrice(sell, sellP5, SELL_JUNK_RATIO);
     const buyTrust = trustworthyPrice(buy, buyP95, BUY_JUNK_RATIO);
     if (sellTrust.price == null && buyTrust.price == null) return null;
@@ -287,10 +553,6 @@ export class MarketDataService {
       buy: buyTrust.price,
       sellP5: positive(sellP5),
       buyP95: positive(buyP95),
-      sellWavg: positive(sellWavg),
-      buyWavg: positive(buyWavg),
-      sellVol: num(sellVol),
-      buyVol: num(buyVol),
       sellAdjusted: sellTrust.adjusted,
       buyAdjusted: buyTrust.adjusted,
       expiresAt,
@@ -309,12 +571,8 @@ export class MarketDataService {
             {
               sell: row.sell?.min,
               sellP5: row.sell?.percentile,
-              sellWavg: row.sell?.weightedAverage,
               buy: row.buy?.max,
               buyP95: row.buy?.percentile,
-              buyWavg: row.buy?.weightedAverage,
-              sellVol: row.sell?.volume,
-              buyVol: row.buy?.volume,
             },
             expiresAt,
           );
@@ -362,12 +620,8 @@ export class MarketDataService {
       {
         sell: sell.best,
         sellP5: sell.percentile,
-        sellWavg: sell.weightedAverage,
         buy: buy.best,
         buyP95: buy.percentile,
-        buyWavg: buy.weightedAverage,
-        sellVol: sell.volume,
-        buyVol: buy.volume,
       },
       expiresAt,
     );
@@ -384,20 +638,35 @@ export class MarketDataService {
     if (this.adjusted?.stale && now - (this.adjusted.retryAt ?? 0) < MarketDataService.RETRY_DELAY_MS) return this.adjusted;
     if (!this.adjusted) {
       const cached = this.readCache('adjusted.json');
-      if (cached?.data) this.adjusted = { expiresAt: 0, data: cached.data };
+      if (cached?.data) {
+        const expiresAt = Number(cached.expiresAt) || 0;
+        this.adjusted = { expiresAt, data: cached.data, stale: !(expiresAt > now) };
+      }
     }
+    // 磁盘缓存还在有效期内（重启后第一个请求）直接使用，不请求 ESI
+    if (!refresh && this.adjusted && this.adjusted.expiresAt > now) return this.adjusted;
+    // 并发请求合并成一次
+    if (this.adjustedInflight) return this.adjustedInflight;
+    const run = (async () => {
+      try {
+        const res = await get(`${ESI}/markets/prices/`, { timeout: 90_000 });
+        const list = await res.json();
+        const data = {};
+        for (const row of list) if (typeof row.adjusted_price === 'number' && row.adjusted_price > 0) data[row.type_id] = row.adjusted_price;
+        this.adjusted = { expiresAt: expiryFrom(res, ADJUSTED_PRICE_TTL.fallback, ADJUSTED_PRICE_TTL.min, ADJUSTED_PRICE_TTL.max), data, stale: false };
+        this.writeCache('adjusted.json', this.adjusted);
+      } catch (err) {
+        if (!this.adjusted?.data) throw err;
+        this.adjusted = { ...this.adjusted, stale: true, retryAt: Date.now() };
+      }
+      return this.adjusted;
+    })();
+    this.adjustedInflight = run;
     try {
-      const res = await get(`${ESI}/markets/prices/`, { timeout: 90_000 });
-      const list = await res.json();
-      const data = {};
-      for (const row of list) if (typeof row.adjusted_price === 'number' && row.adjusted_price > 0) data[row.type_id] = row.adjusted_price;
-      this.adjusted = { expiresAt: expiryFrom(res, ADJUSTED_PRICE_TTL.fallback, ADJUSTED_PRICE_TTL.min, ADJUSTED_PRICE_TTL.max), data, stale: false };
-      this.writeCache('adjusted.json', this.adjusted);
-    } catch (err) {
-      if (!this.adjusted?.data) throw err;
-      this.adjusted = { ...this.adjusted, stale: true, retryAt: now };
+      return await run;
+    } finally {
+      this.adjustedInflight = null;
     }
-    return this.adjusted;
   }
 
   // ---- 星系成本指数 -------------------------------------------------------------
@@ -408,24 +677,37 @@ export class MarketDataService {
     if (this.indices?.stale && now - (this.indices.retryAt ?? 0) < MarketDataService.RETRY_DELAY_MS) return this.indices;
     if (!this.indices) {
       const cached = this.readCache('cost-indices.json');
-      if (cached?.data) this.indices = { expiresAt: 0, data: cached.data };
-    }
-    try {
-      const res = await get(`${ESI}/industry/systems/`, { timeout: 90_000 });
-      const list = await res.json();
-      const data = {};
-      for (const row of list) {
-        const entry = {};
-        for (const c of row.cost_indices ?? []) entry[c.activity] = c.cost_index;
-        data[row.solar_system_id] = entry;
+      if (cached?.data) {
+        const expiresAt = Number(cached.expiresAt) || 0;
+        this.indices = { expiresAt, data: cached.data, stale: !(expiresAt > now) };
       }
-      this.indices = { expiresAt: expiryFrom(res, COST_INDEX_TTL.fallback, COST_INDEX_TTL.min, COST_INDEX_TTL.max), data, stale: false };
-      this.writeCache('cost-indices.json', this.indices);
-    } catch (err) {
-      if (!this.indices?.data) throw err;
-      this.indices = { ...this.indices, stale: true, retryAt: now };
     }
-    return this.indices;
+    if (!refresh && this.indices && this.indices.expiresAt > now) return this.indices;
+    if (this.indicesInflight) return this.indicesInflight;
+    const run = (async () => {
+      try {
+        const res = await get(`${ESI}/industry/systems/`, { timeout: 90_000 });
+        const list = await res.json();
+        const data = {};
+        for (const row of list) {
+          const entry = {};
+          for (const c of row.cost_indices ?? []) entry[c.activity] = c.cost_index;
+          data[row.solar_system_id] = entry;
+        }
+        this.indices = { expiresAt: expiryFrom(res, COST_INDEX_TTL.fallback, COST_INDEX_TTL.min, COST_INDEX_TTL.max), data, stale: false };
+        this.writeCache('cost-indices.json', this.indices);
+      } catch (err) {
+        if (!this.indices?.data) throw err;
+        this.indices = { ...this.indices, stale: true, retryAt: Date.now() };
+      }
+      return this.indices;
+    })();
+    this.indicesInflight = run;
+    try {
+      return await run;
+    } finally {
+      this.indicesInflight = null;
+    }
   }
 
   /** 某星系四类活动的成本指数（未知时为 0）。 */
