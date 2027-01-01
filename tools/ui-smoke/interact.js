@@ -115,6 +115,40 @@
         ['1 天', '3 天', '7 天', '30 天'].every((label) => [...document.querySelectorAll('#pane-planetary button')].some((b) => text(b) === label)),
       planetText.slice(0, 160),
     );
+    // 一级产物表：按占一级产物需求总量的比例分配星球数，总数可配置（未填时只显示占比）
+    const p1Group = () => [...document.querySelectorAll('#pane-planetary .group')].find((g) => /^一级行星产物/.test(text(g.querySelector('h3')) ?? ''));
+    const p1Column = (label) => {
+      const group = p1Group();
+      const index = [...group.querySelectorAll('thead th')].findIndex((th) => text(th) === label);
+      return [...group.querySelectorAll('tbody tr')].map((tr) => text(tr.children[index]));
+    };
+    const p1TotalInput = () => document.querySelector('#pane-planetary #pi1-planet-total');
+    const p1Shares = p1Column('一级占比');
+    check(
+      '一级产物表有「一级占比」「所需星球数」两列和「一级产物星球总数」输入框，未填时星球数为「—」',
+      p1Shares.length > 0 &&
+        Math.abs(p1Shares.reduce((sum, value) => sum + Number.parseFloat(value), 0) - 100) < 0.2 &&
+        p1Column('所需星球数').every((value) => value === '—') &&
+        !!p1TotalInput() &&
+        p1TotalInput().value === '',
+      `${p1Shares.join('+')} / ${p1Column('所需星球数').join(' | ')}`,
+    );
+    check(
+      '二～四级产物表没有「所需星球数」这一列',
+      [...document.querySelectorAll('#pane-planetary .group')].filter((g) => g !== p1Group()).every((g) => ![...g.querySelectorAll('thead th')].some((th) => text(th) === '所需星球数')),
+    );
+    p1TotalInput().value = '10';
+    p1TotalInput().dispatchEvent(new Event('change', { bubbles: true }));
+    await sleep(200);
+    check(
+      '填一级产物星球总数 10 后：各行相加等于 10，合计行也是 10，输入框保持 10',
+      p1Column('所需星球数').reduce((sum, value) => sum + (Number.parseInt(value.replaceAll(',', ''), 10) || 0), 0) === 10 && p1TotalInput().value === '10' && text(p1Group().querySelector('tfoot'))?.endsWith('10'),
+      p1Column('所需星球数').join('+'),
+    );
+    p1TotalInput().value = '';
+    p1TotalInput().dispatchEvent(new Event('change', { bubbles: true }));
+    await sleep(200);
+    check('清空一级产物星球总数后回到「—」', p1Column('所需星球数').every((value) => value === '—') && p1TotalInput().value === '');
     const rawDedupeText = text($('pane-raw'));
     check(
       '原材料汇总列出发明材料，行星原料和行星产物改为指向行星产物页',

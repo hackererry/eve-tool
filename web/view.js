@@ -1,6 +1,6 @@
 /** 各标签页的渲染。只把计算结果画到页面上，不保存状态；用户的操作通过 actions 回调交给 app.js。 */
 import { clamp, fmtDuration, fmtInt, fmtIsk, fmtPct, fmtQty, fmtSigned, fmtUnit, fmtVol, h } from './format.js';
-import { CLASS_LABELS, PI_COLONY, PI_P0_PLANETS, REFINE_FAMILIES, mineralBuyRatio, planetaryScheduleForPlanets, planetsForPi, volumeLimits } from './rules.js';
+import { CLASS_LABELS, PI_COLONY, PI_P0_PLANETS, REFINE_FAMILIES, allocateByShare, mineralBuyRatio, planetaryScheduleForPlanets, planetsForPi, volumeLimits } from './rules.js';
 import { sourceCandidates } from './refine.js';
 
 const KIND_LABEL = { manufacture: '制造', reaction: '反应', pi: '行星' };
@@ -319,31 +319,75 @@ export function renderTree(container, result, { expanded, buySide, mineralRatio 
 }
 
 // ---- 行星开发各级产物 --------------------------------------------------------------
-/** 自产行星产物（四级→一级）按层级的表格；没有自产行星产物时返回空数组。 */
-function planetaryBlocks(result, { showOwn = false } = {}) {
+/**
+ * 自产行星产物（四级→一级）按层级的表格；没有自产行星产物时返回空数组。
+ * p1（可选）：一级行星产物的星球分配 —— { total: 星球总数或 null, rows: 与一级产物逐项对应的 { share, exact, planets }, control: 标题行右侧的输入框 }。
+ */
+function planetaryBlocks(result, { showOwn = false, p1 = null } = {}) {
   const tiers = result.planetary?.tiers ?? [];
   if (!tiers.length) return [];
   const head = showOwn
     ? [['产物'], ['需求数量', true], ['周期', true], ['单件成本', true], ['成本小计（含下级）', true], ['本级新增', true]]
     : [['产物'], ['需求数量', true], ['周期', true], ['单件成本', true], ['成本小计（含下级）', true]];
-  return tiers.map((tier) =>
-    h('div', { class: 'group' },
-      h('h3', null, tier.label, h('span', { class: 'muted' }, `${tier.items.length} 种 · 含下级成本 ${fmtIsk(tier.cost, { compact: false })}${tier.ownCost > 0.005 ? ` · 本级新增 ${fmtIsk(tier.ownCost, { compact: false })}` : ''}`)),
-      table(
-        head,
-        tier.items.map((item) =>
+  return tiers.map((tier) => {
+    const allocation = p1 && tier.cls === 'pi1' ? p1 : null;
+    const isP1 = allocation?.rows?.length === tier.items.length;
+    // 精确值固定保留两位小数：fmtQty 对 1000 以上的数只显示整数，会和取整后的分配结果对不上
+    const exactText = (row) => (row.exact == null ? null : `按比例 ${(Math.round(row.exact * 100) / 100).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} 颗`);
+    const planetText = (row) => (row.planets == null ? '—' : fmtInt(row.planets));
+    const planetTitle = (row) => exactText(row) ?? '填写「一级产物星球总数」后按占比分配';
+    const columns = head.concat(isP1 ? [['一级占比', true], ['所需星球数', true]] : []);
+    const body = tier.items.map((item, index) => {
+      const row = isP1 ? allocation.rows[index] : null;
+      return h('tr', null,
+        h('td', null, h('span', { class: 'zh' }, item.zh || item.en), item.zh && item.zh !== item.en ? h('span', { class: 'en' }, item.en) : null),
+        h('td', { class: 'num' }, fmtQty(item.qty)),
+        h('td', { class: 'num' }, fmtQty(item.cycles)),
+        h('td', { class: 'num' }, item.qty > 0 ? fmtUnit(item.unitCost) : '—'),
+        h('td', { class: 'num' }, fmtIsk(item.cost, { compact: false })),
+        showOwn ? h('td', { class: 'num' }, fmtIsk(item.own, { compact: false })) : null,
+        row ? h('td', { class: 'num', title: exactText(row) }, fmtPct(row.share, row.share < 0.01 ? 2 : 1)) : null, // 不到 1% 的多显示一位小数，避免显示成 0.0%
+        row ? h('td', { class: 'num', title: planetTitle(row) }, planetText(row)) : null,
+      );
+    });
+    const foot = isP1
+      ? [
           h('tr', null,
-            h('td', null, h('span', { class: 'zh' }, item.zh || item.en), item.zh && item.zh !== item.en ? h('span', { class: 'en' }, item.en) : null),
-            h('td', { class: 'num' }, fmtQty(item.qty)),
-            h('td', { class: 'num' }, fmtQty(item.cycles)),
-            h('td', { class: 'num' }, item.qty > 0 ? fmtUnit(item.unitCost) : '—'),
-            h('td', { class: 'num' }, fmtIsk(item.cost, { compact: false })),
-            showOwn ? h('td', { class: 'num' }, fmtIsk(item.own, { compact: false })) : null,
+            h('td', null, '合计'),
+            h('td', { class: 'num' }, fmtQty(tier.items.reduce((sum, item) => sum + item.qty, 0))),
+            h('td', { class: 'num' }, fmtQty(tier.items.reduce((sum, item) => sum + item.cycles, 0))),
+            h('td'),
+            h('td', { class: 'num' }, fmtIsk(tier.cost, { compact: false })),
+            showOwn ? h('td', { class: 'num' }, fmtIsk(tier.ownCost, { compact: false })) : null,
+            h('td', { class: 'num' }, '100%'),
+            h('td', { class: 'num' }, allocation.total == null ? '—' : fmtInt(allocation.total)),
           ),
+        ]
+      : null;
+    return h(
+      'div',
+      { class: 'group' },
+      h(
+        'h3',
+        { style: isP1 && allocation.control ? { alignItems: 'center' } : null }, // 带输入框时标题与输入框垂直居中
+        tier.label,
+        h(
+          'span',
+          { class: 'muted', style: isP1 && allocation.control ? { marginRight: 'auto' } : null },
+          `${tier.items.length} 种 · 含下级成本 ${fmtIsk(tier.cost, { compact: false })}${tier.ownCost > 0.005 ? ` · 本级新增 ${fmtIsk(tier.ownCost, { compact: false })}` : ''}`,
         ),
+        isP1 ? allocation.control : null,
       ),
-      h('p', { class: 'hint' }, '成本小计含下级产物与 P0 行星原料采购，各层不能相加；P0 行星原料与产线排布见“行星产物”页。'),
-    ));
+      table(columns, body, foot),
+      h(
+        'p',
+        { class: 'hint' },
+        isP1
+          ? '一级占比 = 该产物需求数量 ÷ 一级行星产物需求总量（一级产物配方都相同，按数量、周期或设施工时算结果一致）。填写星球总数后按占比取整分配，合计等于总数；占比不足一颗的产物可能是 0 颗（悬停可看精确值）。这个总数只用于一级产物之间，与产线排布里的星球数无关。成本小计含下级产物与 P0 行星原料采购，各层不能相加。'
+          : '成本小计含下级产物与 P0 行星原料采购，各层不能相加；P0 行星原料与产线排布见本页下方。',
+      ),
+    );
+  });
 }
 
 // ---- 原材料汇总 -------------------------------------------------------------------
@@ -536,11 +580,44 @@ export function renderPlanetary(container, result, state = {}, actions = {}) {
     }
   }
 
-  // 2) 自产行星产物按层级（数量、周期、成本；沿用原来成本构成页的表格）
+  // 一级产物：按占一级产物需求总量的比例分配星球数；总数由用户填写，未填时只显示占比
+  const p1Tier = tiers.find((tier) => tier.cls === 'pi1');
+  let p1 = null;
+  if (p1Tier) {
+    const p1Planets = Number(state.planetaryP1Planets) > 0 ? Math.floor(Number(state.planetaryP1Planets)) : null;
+    const p1TotalQty = p1Tier.items.reduce((sum, item) => sum + Math.max(0, item.qty), 0);
+    const p1Shares = p1Tier.items.map((item) => (p1TotalQty > 0 ? Math.max(0, item.qty) / p1TotalQty : 0));
+    const p1Allocated = p1Planets == null ? null : allocateByShare(p1Shares, p1Planets);
+    const p1Input = h('input', {
+      type: 'number',
+      min: '1',
+      max: '9999',
+      step: '1',
+      id: 'pi1-planet-total',
+      'aria-label': '一级产物星球总数',
+      title: '输入用于生产一级行星产物的星球总数，按各产物占一级产物需求总量的比例分配（留空则只显示占比）',
+      onchange: () => {
+        const n = Math.floor(Number(p1Input.value));
+        actions.setPlanetaryP1Planets?.(p1Input.value === '' || !Number.isFinite(n) || n <= 0 ? null : n);
+      },
+    });
+    p1Input.value = p1Planets == null ? '' : String(p1Planets);
+    p1 = {
+      total: p1Planets,
+      rows: p1Tier.items.map((item, index) => ({
+        share: p1Shares[index],
+        exact: p1Planets == null ? null : p1Planets * p1Shares[index],
+        planets: p1Allocated?.[index] ?? null,
+      })),
+      control: h('label', { class: 'inline-field' }, '一级产物星球总数', p1Input),
+    };
+  }
+
+  // 2) 自产行星产物按层级（数量、周期、成本；沿用原来成本构成页的表格；一级产物另按占比分配星球数）
   if (tiers.length) {
     sections.push(
       h('div', { class: 'pane-head' }, h('h2', null, '自产行星产物（按层级）'), h('span', { class: 'muted' }, '数量、周期与各级成本；成本小计含下级产物与 P0 行星原料采购，各层不能相加')),
-      ...planetaryBlocks(result, { showOwn: true }),
+      ...planetaryBlocks(result, { showOwn: true, p1 }),
     );
   } else if (direct.length) {
     sections.push(h('p', { class: 'hint' }, '当前行星材料都是直接购买的，没有自产行星产物，因此没有行星产物产线。'));

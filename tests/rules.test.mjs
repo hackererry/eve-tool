@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  allocateByShare,
   brokerFeeRate,
   buildFacilities,
   defaultSettings,
@@ -163,6 +164,41 @@ test('行星产线星球数估算：指挥中心升级 V 的 CPU / 电网与发�
   assert.equal(planetsForPi({ basic: 1575, advanced: 916 }).planets, 104);
   // 只有高科技设施（四级）时同样计入设施与发射台
   assert.deepEqual(planetsForPi({ highTech: 1 }), { planets: 1, cpu: 1100 + 3600, power: 400 + 700, launchpads: 1 });
+});
+
+test('按占比分配星球数：取整后合计等于总数，每项与精确值相差不到 1', () => {
+  assert.deepEqual(allocateByShare([], 5), []);
+  // 5 : 3 : 2 分 10 颗 → 5 / 3 / 2
+  assert.deepEqual(allocateByShare([5, 3, 2], 10), [5, 3, 2]);
+  // 同样的占比分 7 颗 → 3.5 / 2.1 / 1.4 → 3 / 2 / 1，余下的 1 颗给小数部分最大的 → 4 / 2 / 1
+  assert.deepEqual(allocateByShare([5, 3, 2], 7), [4, 2, 1]);
+  // 小数部分并列时权重大的优先：3 : 1 分 2 颗 → 1.5 / 0.5 → 2 / 0
+  assert.deepEqual(allocateByShare([3, 1], 2), [2, 0]);
+  // 小数部分与权重都并列时按传入顺序
+  assert.deepEqual(allocateByShare([1, 1], 1), [1, 0]);
+  // 总数小于项数时同样按比例分，有的项是 0
+  assert.deepEqual(allocateByShare([1, 1, 1], 2), [1, 1, 0]);
+  // 零权重的项不分
+  assert.deepEqual(allocateByShare([4, 0, 1], 5), [4, 0, 1]);
+  // 权重全为 0 时平均分
+  assert.deepEqual(allocateByShare([0, 0, 0], 6), [2, 2, 2]);
+  // 总数不是正整数时不分配
+  for (const bad of [0, -3, Number.NaN, null, undefined, 'x']) assert.deepEqual(allocateByShare([1, 1], bad), [0, 0]);
+  // 随机数据：合计恒等于总数，每项与精确值相差不到 1
+  let seed = 7;
+  const rand = () => (seed = (seed * 1103515245 + 12345) % 2147483648) / 2147483648;
+  for (let round = 0; round < 500; round++) {
+    const n = 1 + Math.floor(rand() * 15);
+    const weights = Array.from({ length: n }, () => Math.floor(rand() * 1000));
+    const total = 1 + Math.floor(rand() * 200);
+    const result = allocateByShare(weights, total);
+    assert.equal(result.reduce((a, b) => a + b, 0), total);
+    const sum = weights.reduce((a, b) => a + b, 0);
+    result.forEach((value, i) => {
+      const exact = sum > 0 ? (total * weights[i]) / sum : total / n;
+      assert.ok(Math.abs(value - exact) < 1, `[${weights.join(',')}] 分 ${total}：第 ${i} 项 ${value} 与精确值 ${exact} 相差达到 1`);
+    });
+  }
 });
 
 test('按星球数反推制造时间：设施装不下时给出最少星球数，能装下时时间随星球数缩短', () => {

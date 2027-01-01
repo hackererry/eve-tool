@@ -87,6 +87,28 @@ export function planetsForPi({ basic = 0, advanced = 0, highTech = 0 } = {}) {
 }
 
 /**
+ * 按占比把一个整数分配给若干项（例如把星球总数分给各种一级行星产物）。
+ * 占比 = 权重 ÷ 权重总和；先取整数部分，再按小数部分从大到小把余数分完（最大余数法），合计恰好等于 total。
+ * 小数部分相同时权重大的优先，再按传入顺序。不保证每项至少 1：占比不足 1 的项可能是 0。
+ * @param {number[]} weights 非负权重（全为 0 时平均分）
+ * @param {number} total 要分配的总数
+ * @returns {number[]}
+ */
+export function allocateByShare(weights, total = 0) {
+  const list = weights ?? [];
+  const count = Math.floor(Number(total));
+  if (!Number.isFinite(count) || count <= 0) return list.map(() => 0);
+  const values = list.map((w) => (Number(w) > 0 ? Number(w) : 0));
+  const sum = values.reduce((a, b) => a + b, 0);
+  const quotas = values.map((w) => count * (sum > 0 ? w / sum : 1 / list.length));
+  const result = quotas.map((q) => Math.floor(q + 1e-9));
+  let remainder = count - result.reduce((a, b) => a + b, 0);
+  const byFraction = quotas.map((q, i) => ({ i, fraction: q - Math.floor(q), weight: values[i] })).sort((a, b) => b.fraction - a.fraction || b.weight - a.weight || a.i - b.i);
+  for (let k = 0; remainder > 0 && k < byFraction.length; k++, remainder--) result[byFraction[k].i] += 1;
+  return result;
+}
+
+/**
  * 反过来：给定星球数，按各产物的设施工时占比分配设施，使所有产物尽量同时完成，推算各产物的制造时间。
  * 每种产物至少 1 座设施（设施类型为 basic / advanced / highTech）；星球容量估算沿用 planetsForPi（含发射台）。
  * @param {{facility:string, facilityHours:number}[]} items

@@ -66,6 +66,8 @@ const state = {
   planetaryDays: 1,
   /** 行星产物页手动设定的星球数；有值时按星球数反推各产物制造时间 */
   planetaryPlanets: null,
+  /** 行星产物页「一级产物星球总数」；有值时按各一级产物占一级产物需求总量的比例分配星球数 */
+  planetaryP1Planets: null,
   tab: 'tree',
   result: null,
   searchActive: 0,
@@ -638,6 +640,11 @@ function renderPane() {
         const n = Math.floor(Number(planets));
         state.planetaryPlanets = planets == null || !Number.isFinite(n) || n <= 0 ? null : Math.min(9999, n);
         renderPane();
+      },
+      setPlanetaryP1Planets: (planets) => {
+        const n = Math.floor(Number(planets));
+        state.planetaryP1Planets = planets == null || !Number.isFinite(n) || n <= 0 ? null : Math.min(9999, n);
+        renderPane(); // 只影响一级产物表的展示，不用重算
       },
     });
   } else if (state.tab === 'refine') {
