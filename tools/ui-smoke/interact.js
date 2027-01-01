@@ -586,7 +586,8 @@
     await sleep(150);
     check('按科技等级筛选只剩 T2', hotRows().length === 1 && /Hobgoblin II/.test(text(hotRows()[0])), hotRowTexts()[0]?.slice(0, 60));
 
-    // 切回“每类前 10”并清空筛选，确认筛选生效于分组视图，再把“地精灵 I”加入生产清单
+    // 切回“每类前 10”并清空筛选，确认筛选生效于分组视图，再从面板加入成品：
+    // 面板保持打开、可以连续添加；已在生产清单里的成品显示为「已加入」
     [...document.querySelectorAll('#hot-panel .hot-sort button')].find((b) => b.textContent === '每类前 10').click();
     await sleep(150);
     check('每类前 10 视图中筛选条件保持生效', hotRows().length === 1 && hotGroups().length === 1 && /无人机/.test(hotGroups()[0] ?? ''), hotRowTexts()[0]?.slice(0, 60));
@@ -596,14 +597,42 @@
     $('hot-tech').value = '';
     $('hot-tech').dispatchEvent(new Event('change', { bubbles: true }));
     await sleep(100);
-    const addRow = hotRows().find((row) => /Hobgoblin I\b|Hobgoblin I 地/.test(text(row)) || (text(row).includes('Hobgoblin I') && !text(row).includes('Hobgoblin II')));
-    addRow?.querySelector('button').click();
+    const addButton = (row) => row?.querySelector('button');
+    const addedIds = () => hotRows().filter((row) => addButton(row)?.disabled === true).map((row) => addButton(row)?.dataset.hotId);
+    const planIds = () => [...document.querySelectorAll('#plan .plan-row')].map((row) => String(row.dataset.productId));
+    const idsInPlan = () => hotRows().map((row) => addButton(row)?.dataset.hotId).filter((id) => planIds().includes(id));
+    const droneRow = (zh) => hotRows().find((row) => new RegExp(`${zh}(?!I)`).test(text(row)));
+    const droneI = () => droneRow('地精灵 I');
+    const droneII = () => droneRow('地精灵 II');
+    const notice = () => text(document.querySelector('#hot-panel .hot-notice'));
+    check('已在生产清单里的成品（地精灵 II）显示为「已加入」且不可重复添加', /已加入/.test(text(addButton(droneII()))) && addButton(droneII())?.disabled === true, text(addButton(droneII())));
+    check('面板里标为「已加入」的成品与生产清单一致', addedIds().join() === idsInPlan().join(), `面板 ${addedIds().join()} / 清单 ${planIds().join()}`);
+
+    addButton(droneI())?.click();
     await sleep(900);
-    check('点“加入清单”后关闭面板并把物品加进生产清单', $('hot-panel').hidden && /2454/.test(location.hash) && [...document.querySelectorAll('#plan .plan-name')].some((b) => /地精灵 I/.test(text(b))), `${location.hash} / ${[...document.querySelectorAll('#plan .plan-name')].map((b) => text(b)).join(' | ')}`);
+    check(
+      '点“加入清单”把物品加进生产清单，面板保持打开',
+      !$('hot-panel').hidden && /2454/.test(location.hash) && [...document.querySelectorAll('#plan .plan-name')].some((b) => /地精灵 I/.test(text(b))) && notice() === '已加入 地精灵 I（本次共 1 个）',
+      `${location.hash} / ${[...document.querySelectorAll('#plan .plan-name')].map((b) => text(b)).join(' | ')} / 提示：${notice()}`,
+    );
+    check('加入后这一行的按钮变为「已加入」', /已加入/.test(text(addButton(droneI()))) && addButton(droneI())?.disabled === true, text(addButton(droneI())));
+
+    // 面板开着时清单在别处变了（这里模拟移除地精灵 II）：对应行要恢复成「加入清单」
+    ;[...document.querySelectorAll('#plan .plan-row')].find((row) => row.dataset.productId === '2456')?.querySelector('.plan-remove')?.click();
+    await sleep(600);
+    check('清单在面板打开期间变化后，按钮状态跟着更新', !planIds().includes('2456') && addButton(droneII())?.disabled === false && /加入清单/.test(text(addButton(droneII()))), `清单 ${planIds().join()} / ${text(addButton(droneII()))}`);
+    addButton(droneII())?.click();
+    await sleep(900);
+    check('不关闭面板继续加入第二个成品', !$('hot-panel').hidden && planIds().includes('2454') && planIds().includes('2456') && addedIds().join() === idsInPlan().join() && notice() === '已加入 地精灵 II（本次共 2 个）', `${location.hash} / 清单 ${planIds().join()} / 面板 ${addedIds().join()} / 提示：${notice()}`);
+
+    ;[...document.querySelectorAll('#hot-panel .hot-head-actions button')].find((b) => b.textContent === '关闭')?.click();
+    await sleep(150);
+    check('点“关闭”收起面板', $('hot-panel').hidden, '');
 
     $('hot-btn').click();
     await sleep(200);
     check('再次打开面板直接使用已加载的数据', !$('hot-panel').hidden && hotRows().length === 4 && hotGroups().length === 3, `${hotRows().length} 行 / ${hotGroups().length} 组`);
+    check('重新打开后仍标出已在清单里的两个成品，上一次的提示已清空', addedIds().join() === '24542456' && notice() === '', `${addedIds().join()} / 提示：${notice()}`);
     document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
     await sleep(150);
     check('按 Esc 关闭面板', $('hot-panel').hidden, '');

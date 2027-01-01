@@ -6,8 +6,44 @@ const money = (value) => (value == null ? '—' : fmtIsk(value));
 const COLUMNS = 10;
 const PER_CATEGORY = 10;
 
-/** 表格的一行物品。 */
-function itemRow(item, rank, actions) {
+const itemName = (item) => item.zh || item.en || `#${item.id}`;
+
+/** 设置「加入清单」按钮的状态：已在本方案生产清单里的成品显示为「已加入」，不能重复添加。 */
+function setAddedState(button, added) {
+  if (button.disabled === added) return; // 状态没变就不动 DOM
+  button.textContent = added ? '✓ 已加入' : '加入清单';
+  button.classList.toggle('is-added', added);
+  button.disabled = added;
+  button.title = added ? '已在本方案的生产清单里' : '';
+}
+
+/** 生产清单变化后，只刷新各行按钮的「加入清单 / 已加入」状态，不整块重绘（保住滚动位置）。 */
+export function syncHotAdded(container, productIds) {
+  const added = new Set([...productIds].map(String));
+  for (const button of container.querySelectorAll('button[data-hot-id]')) setAddedState(button, added.has(button.dataset.hotId));
+}
+
+/** 面板里列表上方的提示行（加入结果等）：notice 为 { message, kind: 'ok' | 'error' | 'info' } 或 null。只换文字，不整块重绘。 */
+export function setHotNotice(container, notice) {
+  const el = container.querySelector('.hot-notice');
+  if (!el) return;
+  el.textContent = notice?.message ?? '';
+  el.className = `hot-notice${notice?.kind ? ` is-${notice.kind}` : ''}`;
+}
+
+/** 表格的一行物品。addedIds：已在本方案生产清单里的成品 id（字符串）。 */
+function itemRow(item, rank, actions, addedIds) {
+  const addButton = h(
+    'button',
+    {
+      type: 'button',
+      class: 'btn btn-sm hot-add',
+      'data-hot-id': String(item.id),
+      onclick: () => actions.add(item.id, itemName(item)),
+    },
+    '加入清单',
+  );
+  setAddedState(addButton, addedIds.has(String(item.id)));
   return h(
     'tr',
     null,
@@ -15,7 +51,7 @@ function itemRow(item, rank, actions) {
     h(
       'td',
       { class: 'hot-name' },
-      h('strong', null, item.zh || item.en || `#${item.id}`),
+      h('strong', null, itemName(item)),
       item.en && item.en !== item.zh ? h('span', { class: 'en' }, item.en) : null,
     ),
     h('td', null, item.category?.zh || item.category?.en || '—'),
@@ -25,11 +61,15 @@ function itemRow(item, rank, actions) {
     h('td', { class: 'num' }, money(item.sell)),
     h('td', { class: 'num' }, count(item.sellVol)),
     h('td', { class: 'num', title: `剔除异常价后的买单数 ${fmtInt(item.buyCount)}` }, count(item.buyVol)),
-    h('td', null, h('button', { type: 'button', class: 'btn btn-sm', onclick: () => actions.add(item.id) }, '加入清单')),
+    h('td', null, addButton),
   );
 }
 
-export function renderHotPanel(container, state, actions) {
+/**
+ * keepScroll：重绘时保留列表的滚动位置。后台同步期间每 2 秒重绘一次，同步状态变化、读完数据也会重绘，
+ * 这些时候列表内容没变，不该跳回顶部；切换视图 / 排序 / 筛选时传 false，回到顶部看新列表。
+ */
+export function renderHotPanel(container, state, actions, { keepScroll = true } = {}) {
   const hot = state.hot;
   if (!hot.open) {
     container.hidden = true;
@@ -37,6 +77,7 @@ export function renderHotPanel(container, state, actions) {
     return;
   }
   container.hidden = false;
+  const addedIds = new Set(state.products.map((p) => String(p.id)));
   const data = hot.data;
   const syncing = hot.sync?.state === 'running';
 
@@ -187,10 +228,10 @@ export function renderHotPanel(container, state, actions) {
         rows = [...groups.values()].flatMap((group) => {
           const top = group.items.slice(0, PER_CATEGORY);
           const title = `${group.label} · 前 ${top.length} 名（共 ${fmtInt(group.items.length)} 种，按近 ${windowDays} 天日均成交量）`;
-          return [h('tr', { class: 'hot-group' }, h('td', { colspan: String(COLUMNS) }, title)), ...top.map((item, index) => itemRow(item, index + 1, actions))];
+          return [h('tr', { class: 'hot-group' }, h('td', { colspan: String(COLUMNS) }, title)), ...top.map((item, index) => itemRow(item, index + 1, actions, addedIds))];
         });
       } else {
-        rows = filtered.map((item, index) => itemRow(item, index + 1, actions));
+        rows = filtered.map((item, index) => itemRow(item, index + 1, actions, addedIds));
       }
       body = h('div', { class: 'hot-table-wrap' }, h('table', { class: 'hot-table' }, header, h('tbody', null, ...rows)));
     }
@@ -204,7 +245,16 @@ export function renderHotPanel(container, state, actions) {
     syncNote,
     hot.error && data ? h('p', { class: 'hot-meta hot-error' }, `读取失败：${hot.error}`) : null,
     controls,
+    // 提示行始终占位：出现提示时列表不会上下跳动
+    h('p', { class: `hot-notice${hot.notice?.kind ? ` is-${hot.notice.kind}` : ''}` }, hot.notice?.message ?? ''),
     body,
   );
+  const previous = keepScroll ? container.querySelector('.hot-table-wrap') : null;
+  const scroll = previous ? { top: previous.scrollTop, left: previous.scrollLeft } : null;
   container.replaceChildren(dialog);
+  const wrap = dialog.querySelector('.hot-table-wrap');
+  if (wrap && scroll) {
+    wrap.scrollTop = scroll.top;
+    wrap.scrollLeft = scroll.left;
+  }
 }

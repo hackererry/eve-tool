@@ -6,7 +6,7 @@ import { planSchedule } from './schedule.js';
 import { createSettingsForm } from './settings-form.js';
 import { initTooltip, renderCost, renderIntermediates, renderPlanetary, renderRaw, renderRefine, renderSummary, renderTree } from './view.js';
 import { renderPlan, renderPlanBar, renderProductPicker } from './plan-view.js';
-import { renderHotPanel } from './hot-view.js';
+import { renderHotPanel, setHotNotice, syncHotAdded } from './hot-view.js';
 import {
   PLANS_KEY,
   activePlan,
@@ -84,8 +84,20 @@ const state = {
   planHistory: { open: false, loading: false, error: null, items: [] },
   /** 界面折叠状态（仅显示，不影响计算）：生产清单、汇总里的各成品明细 */
   collapsed: { plan: false, summaryProducts: false },
-  /** 热门成品排行榜面板 */
-  hot: { open: false, loading: false, error: null, data: null, sync: null, view: 'category', sort: 'avg7', category: '', tech: '' },
+  /** 热门成品排行榜面板。added / notice：本次打开面板期间加入的成品数与列表上方的提示行 */
+  hot: {
+    open: false,
+    loading: false,
+    error: null,
+    data: null,
+    sync: null,
+    view: 'category',
+    sort: 'avg7',
+    category: '',
+    tech: '',
+    added: 0,
+    notice: null,
+  },
   /** 余料消化推荐（提炼方案页） */
   surplusRecommend: { loading: false, error: null, data: null, requestId: 0, page: 0, category: '', tech: '', sort: 'totalProfit' },
 };
@@ -524,6 +536,7 @@ async function refreshWorkspaceFromServer() {
 
 // ---- 计算 -----------------------------------------------------------------------
 function recalc() {
+  syncHotAddedState();
   if (!state.products.length || !Object.keys(state.nodes).length) return;
   const itemTimeSkills = state.meta.skills?.itemTimeSkills ?? null;
   const result = calculate({
@@ -1064,9 +1077,9 @@ function mergeNodes() {
   }
 }
 
-/** 把清单里还没有子图的成品补齐，然后取价、计算。 */
 /** 加载请求的序号：前一次加载还没完成又发起了新的（切换方案 / 枢纽、增删成品）时，旧请求的结果不再使用 */
 let loadSeq = 0;
+/** 把清单里还没有子图的成品补齐，然后取价、计算。返回 true 表示加载完成；false 表示失败（已显示「加载失败」）；被后一次加载取代时返回 undefined。 */
 async function loadProducts(refresh = false) {
   const seq = ++loadSeq;
   try {
@@ -1092,12 +1105,14 @@ async function loadProducts(refresh = false) {
     if (document.activeElement !== $('search')) $('search').value = nameOf(state.currentProductId);
     renderDataNote();
     writeHash();
+    return true;
   } catch (err) {
     showStatus(`加载失败：${err.message}`, true);
+    return seq === loadSeq ? false : undefined;
   }
 }
 
-/** 从搜索结果里选中一个成品：已在清单里就切过去看它，否则加进清单。 */
+/** 从搜索结果里选中一个成品：已在清单里就切过去看它，否则加进清单。返回值同 loadProducts。 */
 async function addProduct(id, qty = 1) {
   if (state.products.some((p) => p.id === id)) {
     showProduct(id);
@@ -1107,7 +1122,7 @@ async function addProduct(id, qty = 1) {
   state.currentProductId = id;
   state.expanded = new Set(['r', ...'0123456789'.split('').map((i) => `r.${i}`)]); // 默认展开到第二层
   saveSettings();
-  await loadProducts();
+  return loadProducts();
 }
 
 function setProductQty(id, qty) {
@@ -1186,37 +1201,46 @@ async function refreshPrices() {
 }
 
 // ---- 热门成品排行榜 ----------------------------------------------------------------
-function renderHotPanelSection() {
-  renderHotPanel($('hot-panel'), state, hotActions());
+function renderHotPanelSection({ keepScroll = true } = {}) {
+  renderHotPanel($('hot-panel'), state, hotActions(), { keepScroll });
+}
+
+/** 生产清单变了（本页加入，或别的页面 / 设备同步过来）时，刷新面板里各行的「加入清单 / 已加入」。 */
+function syncHotAddedState() {
+  if (state.hot.open) syncHotAdded($('hot-panel'), state.products.map((p) => p.id));
 }
 
 function hotActions() {
+  // 切换视图 / 排序 / 筛选后列表内容变了，回到顶部
+  const relist = () => renderHotPanelSection({ keepScroll: false });
   return {
     close: () => closeHotPanel(),
     reload: () => void fetchHot(),
     sync: () => void startHotSync(),
     view: (mode) => {
       state.hot.view = mode === 'all' ? 'all' : 'category';
-      renderHotPanelSection();
+      relist();
     },
     sort: (field) => {
       state.hot.sort = field;
-      renderHotPanelSection();
+      relist();
     },
     category: (value) => {
       state.hot.category = value;
-      renderHotPanelSection();
+      relist();
     },
     tech: (value) => {
       state.hot.tech = value;
-      renderHotPanelSection();
+      relist();
     },
-    add: (id) => void addFromHot(id),
+    add: (id, label) => void addFromHot(id, label),
   };
 }
 
 function openHotPanel() {
   state.hot.open = true;
+  state.hot.added = 0;
+  state.hot.notice = null;
   renderHotPanelSection();
   void fetchHot();
 }
@@ -1298,10 +1322,27 @@ async function pollHotSync() {
   }
 }
 
-async function addFromHot(id) {
-  closeHotPanel();
-  await addProduct(id);
-  toast(`${nameOf(id)} 已加入生产清单`);
+/** 面板列表上方的提示行：加入结果写在这里（toast 在面板底下看不到，放在面板上又会挡住列表最后几行）。 */
+function hotNotice(kind, message) {
+  state.hot.notice = { kind, message };
+  setHotNotice($('hot-panel'), state.hot.notice);
+}
+
+/**
+ * 热门成品面板里点「加入清单」：面板保持打开，可以连续添加多个成品。
+ * 成品一写进清单就把这一行改成「已加入」，不用等数据加载完。
+ */
+async function addFromHot(id, label = nameOf(id)) {
+  if (state.products.some((p) => p.id === id)) {
+    syncHotAddedState();
+    hotNotice('info', `${label} 已在生产清单中`);
+    return;
+  }
+  const loading = addProduct(id); // 同步部分已经把成品写进清单
+  syncHotAddedState();
+  const ok = await loading;
+  if (ok === false) hotNotice('error', `${label} 已加入生产清单，但数据加载失败，请关闭面板后点「刷新价格」重试`);
+  else hotNotice('ok', `已加入 ${label}（本次共 ${++state.hot.added} 个）`);
 }
 
 // ---- 搜索 -------------------------------------------------------------------------
