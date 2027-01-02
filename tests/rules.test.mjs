@@ -10,10 +10,9 @@ import {
   materialQuantity,
   mergeSettings,
   mineralBuyRatio,
-  planetaryScheduleForPlanets,
-  planetsForPi,
   reprocessingYield,
   rigBonuses,
+  scaleQuantity,
   salesTaxRate,
   scrapYield,
   securityMultiplier,
@@ -152,20 +151,6 @@ test('矿物类产物买单价格比例：默认 100，取整并限制在 10～2
   for (const bad of [0, -20, null, 'x', Number.NaN]) assert.equal(mineralBuyRatio({ mineralPurchase: { ratio: bad } }), 100);
 });
 
-test('行星产线星球数估算：指挥中心升级 V 的 CPU / 电网与发射台', () => {
-  assert.deepEqual(planetsForPi({}), { planets: 0, cpu: 0, power: 0, launchpads: 0 });
-  const small = planetsForPi({ basic: 11 });
-  assert.equal(small.planets, 1);
-  assert.equal(small.launchpads, 1);
-  assert.equal(small.cpu, 11 * 200 + 3600);
-  assert.equal(small.power, 11 * 800 + 700);
-  // 以前实算过的两档：1 天档 11001 基础 + 6382 高级 ≈ 726 颗；7 天档 ≈ 104 颗
-  assert.equal(planetsForPi({ basic: 11001, advanced: 6382 }).planets, 726);
-  assert.equal(planetsForPi({ basic: 1575, advanced: 916 }).planets, 104);
-  // 只有高科技设施（四级）时同样计入设施与发射台
-  assert.deepEqual(planetsForPi({ highTech: 1 }), { planets: 1, cpu: 1100 + 3600, power: 400 + 700, launchpads: 1 });
-});
-
 test('按占比分配星球数：取整后合计等于总数，每项与精确值相差不到 1', () => {
   assert.deepEqual(allocateByShare([], 5), []);
   // 5 : 3 : 2 分 10 颗 → 5 / 3 / 2
@@ -201,16 +186,22 @@ test('按占比分配星球数：取整后合计等于总数，每项与精确�
   }
 });
 
-test('按星球数反推制造时间：设施装不下时给出最少星球数，能装下时时间随星球数缩短', () => {
-  const items = Array.from({ length: 30 }, () => ({ facility: 'basic', facilityHours: 1000 }));
-  const none = planetaryScheduleForPlanets(items, 1);
-  assert.equal(none.feasible, false);
-  assert.equal(none.minPlanets, 2); // 30 种产物每种至少 1 座设施
-  const ten = planetaryScheduleForPlanets(items, 10);
-  const twenty = planetaryScheduleForPlanets(items, 20);
-  assert.equal(ten.feasible, true);
-  assert.ok(twenty.days < ten.days);
-  assert.equal(ten.facilities.reduce((a, b) => a + b, 0) > 0, true);
-  assert.ok(ten.colony.planets <= 10);
-  assert.ok(Math.abs(ten.days - Math.max(...ten.times)) < 1e-9);
+test('批量按比例调整数量：四舍五入到整数、最少 1，不被浮点误差带偏', () => {
+  assert.equal(scaleQuantity(10, 2), 20);
+  assert.equal(scaleQuantity(10, 0.5), 5);
+  assert.equal(scaleQuantity(1000, 1.5), 1500);
+  // 进位：3 × 0.5 = 1.5 → 2
+  assert.equal(scaleQuantity(3, 0.5), 2);
+  // 最少保留 1
+  assert.equal(scaleQuantity(1, 0.5), 1);
+  assert.equal(scaleQuantity(1, 0.001), 1);
+  assert.equal(scaleQuantity(15, 0.1), 2);
+  // 浮点误差：5 × 1.1 = 5.500000000000001、1.15 × 10 = 11.499999999999998、3 × 1.1 = 3.3000000000000003
+  assert.equal(scaleQuantity(5, 1.1), 6);
+  assert.equal(scaleQuantity(1.15, 10), 12);
+  assert.equal(scaleQuantity(3, 1.1), 3);
+  assert.equal(scaleQuantity(1000, 1.1), 1100);
+  // 非正数或非法倍数一律至少是 1
+  for (const bad of [0, -3, Number.NaN, null, undefined, 'x']) assert.equal(scaleQuantity(10, bad), 1);
+  assert.equal(scaleQuantity(0, 10), 1);
 });

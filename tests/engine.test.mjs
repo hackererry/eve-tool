@@ -587,19 +587,6 @@ test('行星开发：一路做到行星原料，原料按一级行星产物的�
   );
   assert.ok(taxed.planetary.tiers.every((t) => t.ownCost > 0));
 
-  // 产线排布用到的配方与设施数据
-  const pi2Item = pi2Tier.items[0];
-  assert.equal(pi2Item.time, 3600);
-  assert.equal(pi2Item.out, 5);
-  assert.equal(pi2Item.facility, 'advanced');
-  near(pi2Item.facilityHours, pi2Item.cycles); // 1 小时一个周期
-  assert.deepEqual(pi2Item.ratio, { pi1: 2, pi2: 1, pi3: 0, pi4: 0, p0PerHour: 12000, capacityPerHour: 5 });
-  assert.equal(pi1ById[41].time, 1800);
-  assert.equal(pi1ById[41].out, 20);
-  assert.equal(pi1ById[41].facility, 'basic');
-  near(pi1ById[41].facilityHours, pi1ById[41].cycles * 0.5); // 30 分钟一个周期
-  assert.deepEqual(pi1ById[41].ratio, { pi1: 1, pi2: 0, pi3: 0, pi4: 0, p0PerHour: 6000, capacityPerHour: 40 });
-
   // 成品直接使用的行星材料：成品 1 的配方直接需要 40（二级）
   assert.equal(result.planetary.direct.length, 1);
   const directP2 = result.planetary.direct[0];

@@ -85,15 +85,19 @@ test('方案数据校验：坏字段回退默认值，不抛错', () => {
   assert.equal(normalized.settings.mode, 'auto');
   assert.equal(normalized.settings.facility.rig, 2);
   assert.equal(normalized.settings.batchMode, defaultSettings().batchMode); // 缺的字段用默认值
-  assert.equal(normalized.characters.length, 12); // 最多 12 个角色
-  assert.equal(normalized.characters[0].skills.massProduction, 5); // 技能等级限制在 0～5
+  // 旧方案内嵌角色转成全局角色的迁移数据，方案本身只保留选中的角色 id
+  assert.equal(normalized.legacyCharacters.length, 20); // 不再截断角色数量
+  assert.equal(normalized.legacyCharacters[0].skills.massProduction, 5); // 技能等级限制在 0～5
+  assert.equal(normalized.planCharacters.length, 20);
+  assert.equal(normalized.planCharacters[0].characterId, 'c0');
   assert.deepEqual(normalized.decisions, { 2456: { kind: 'buy' } });
   assert.equal(normalized.currentProductId, 2456); // 不存在的成品回退到第一个
 
   const empty = normalizePlanData(null, META);
   assert.deepEqual(empty.products, []);
   assert.equal(empty.hubId, 'jita');
-  assert.equal(empty.characters.length, 1);
+  assert.equal(empty.planCharacters.length, 0);
+  assert.equal(empty.legacyCharacters.length, 0);
   assert.equal(empty.settings.mode, defaultSettings().mode);
 });
 
@@ -103,7 +107,7 @@ test('快照是深拷贝，之后改状态不影响快照', () => {
     hubId: 'jita',
     system: null,
     settings: { mode: 'buy', oreChoice: { 34: 1230 } },
-    characters: [{ id: 'c1', name: 'A', skills: {} }],
+    planCharacters: [{ characterId: 'c1', stages: ['t1'] }],
     decisions: { 34: { kind: 'buy' } },
     currentProductId: 2456,
   };
@@ -114,6 +118,8 @@ test('快照是深拷贝，之后改状态不影响快照', () => {
   assert.equal(snapshot.products[0].qty, 1);
   assert.equal(snapshot.decisions[34].kind, 'buy');
   assert.equal(snapshot.settings.oreChoice[34], 1230);
+  assert.deepEqual(snapshot.planCharacters, [{ characterId: 'c1', stages: ['t1'] }]);
+  assert.equal('characters' in snapshot, false);
 });
 
 test('方案的保存、更新、重命名、切换与删除', () => {

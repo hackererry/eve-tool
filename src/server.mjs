@@ -14,6 +14,8 @@ import { fileURLToPath } from 'node:url';
 import { importSde } from '../tools/import-sde.mjs';
 import { HotProductsService } from './hot.mjs';
 import { setOutboundLogger } from './outbound.mjs';
+import { EsiService } from './esi.mjs';
+import { PlanetService } from './planets.mjs';
 import { HUBS, MarketDataService } from './prices.mjs';
 import { Sde } from './sde.mjs';
 import { recommendSurplus } from './surplus.mjs';
@@ -208,10 +210,25 @@ function listen(server, host, port) {
  * @param {WorkspaceStore|null} [args.workspace] 服务端工作区存储；不传则相关接口返回 503
  * @returns {(req:import('node:http').IncomingMessage, res:import('node:http').ServerResponse) => Promise<void>}
  */
-export function createHandler({ sde, market, hot = null, hubs = HUBS, runImport = importSde, logger = () => {}, accessLog = null, workspace = null }) {
+export function createHandler({ sde, market, planets = null, esi = null, hot = null, hubs = HUBS, runImport = importSde, logger = () => {}, accessLog = null, workspace = null }) {
   const sdeJob = { state: 'idle', message: '' };
   const hubById = new Map(hubs.map((h) => [h.id, h]));
   for (const hub of hubs) hub.systemId = sde.systems.find((s) => s[1] === hub.systemName)?.[0] ?? null;
+
+  const requestOrigin = (req) => {
+    const forwardedProto = String(req.headers?.['x-forwarded-proto'] ?? '').split(',')[0].trim();
+    const forwardedHost = String(req.headers?.['x-forwarded-host'] ?? '').split(',')[0].trim();
+    const proto = forwardedProto || (req.socket?.encrypted ? 'https' : 'http');
+    return `${proto}://${forwardedHost || req.headers?.host || '127.0.0.1'}`;
+  };
+  const esiRedirectUri = (req) => `${requestOrigin(req)}/api/esi/callback`;
+  const cookiesOf = (req) => Object.fromEntries(String(req.headers?.cookie ?? '').split(';').map((part) => part.trim().split('=')).filter((pair) => pair.length === 2).map(([key, value]) => [key, decodeURIComponent(value)]));
+  const redirect = (res, location, cookies = []) => {
+    const headers = { Location: location };
+    if (cookies.length) headers['Set-Cookie'] = cookies;
+    res.writeHead(302, headers);
+    res.end();
+  };
 
   /** 路由与业务处理；出错时抛出 HttpError（或上游网络错误）。 */
   async function route(req, res) {
@@ -220,7 +237,7 @@ export function createHandler({ sde, market, hot = null, hubs = HUBS, runImport 
     const routeKey = `${req.method} ${pathname}`;
 
     if (routeKey === 'GET /api/meta') {
-      sendJson(res, 200, { sde: sde.meta, hubs, industry: sde.industry, skills: sde.skillEffects(), counts: { products: sde.searchIndex.length } });
+      sendJson(res, 200, { sde: sde.meta, hubs, industry: sde.industry, skills: sde.skillEffects(), esiSkills: sde.esiSkillMap(), counts: { products: sde.searchIndex.length } });
     } else if (routeKey === 'GET /api/search') {
       const query = (url.searchParams.get('q') ?? '').slice(0, 80);
       const limit = Math.min(50, Math.max(1, Number(url.searchParams.get('limit')) || 20));
@@ -259,6 +276,67 @@ export function createHandler({ sde, market, hot = null, hubs = HUBS, runImport 
       sendJson(res, 200, result);
     } else if (routeKey === 'GET /api/systems') {
       sendJson(res, 200, sde.searchSystems((url.searchParams.get('q') ?? '').slice(0, 80)));
+    } else if (routeKey === 'GET /api/esi/status') {
+      if (!esi) throw new HttpError(503, 'ESI 服务未启用');
+      sendJson(res, 200, esi.status(esiRedirectUri(req)));
+    } else if (routeKey === 'GET /api/esi/login') {
+      if (!esi) throw new HttpError(503, 'ESI 服务未启用');
+      logger(`ESI 登录使用的回调地址：${esiRedirectUri(req)}`);
+      let login;
+      try {
+        login = esi.beginLogin(esiRedirectUri(req));
+      } catch (err) {
+        throw new HttpError(400, err.message);
+      }
+      redirect(res, login.url, [`esi_state=${encodeURIComponent(login.state)}; HttpOnly; SameSite=Lax; Path=/api/esi; Max-Age=600`]);
+    } else if (routeKey === 'GET /api/esi/callback') {
+      if (!esi) throw new HttpError(503, 'ESI 服务未启用');
+      const clear = 'esi_state=; HttpOnly; SameSite=Lax; Path=/api/esi; Max-Age=0';
+      const oauthError = url.searchParams.get('error');
+      if (oauthError) {
+        redirect(res, `/#esi=error&message=${encodeURIComponent(oauthError)}`, [clear]);
+        return;
+      }
+      const code = url.searchParams.get('code') ?? '';
+      const state = url.searchParams.get('state') ?? '';
+      if (!code || !state || cookiesOf(req).esi_state !== state) {
+        redirect(res, `/#esi=error&message=${encodeURIComponent('授权回调校验失败，请重新发起授权')}`, [clear]);
+        return;
+      }
+      const entry = esi.consumeState(state);
+      if (!entry) {
+        redirect(res, `/#esi=error&message=${encodeURIComponent('授权请求已过期，请重新发起授权')}`, [clear]);
+        return;
+      }
+      try {
+        const identity = await esi.completeLogin(code, entry.redirectUri);
+        redirect(res, `/#esi=linked&character=${identity.characterId}`, [clear]);
+      } catch (err) {
+        redirect(res, `/#esi=error&message=${encodeURIComponent(err.message)}`, [clear]);
+      }
+    } else if (routeKey === 'POST /api/esi/sync') {
+      if (!esi) throw new HttpError(503, 'ESI 服务未启用');
+      const body = await readJsonBody(req);
+      const ids = Array.isArray(body?.characterIds) ? body.characterIds.map(Number).filter((n) => Number.isSafeInteger(n) && n > 0) : null;
+      logger(`ESI 手动同步请求：${ids ? `角色 ${ids.join(', ')}` : '全部角色'}`);
+      const results = await esi.syncAll(ids);
+      sendJson(res, 200, { results, status: esi.status(esiRedirectUri(req)) });
+    } else if (routeKey === 'GET /api/esi/snapshots') {
+      if (!esi) throw new HttpError(503, 'ESI 服务未启用');
+      const snapshots = Object.keys(esi.tokens).map((id) => esi.publicSnapshot(esi.loadSnapshot(Number(id))));
+      sendJson(res, 200, { snapshots });
+    } else if (req.method === 'GET' && pathname.startsWith('/api/esi/snapshots/')) {
+      if (!esi) throw new HttpError(503, 'ESI 服务未启用');
+      const id = Number(pathname.slice('/api/esi/snapshots/'.length));
+      if (!Number.isSafeInteger(id) || id <= 0 || !esi.tokens[id]) throw new HttpError(404, '没有这个角色快照');
+      sendJson(res, 200, esi.publicSnapshot(esi.loadSnapshot(id)));
+    } else if (routeKey === 'GET /api/planetary/catalog') {
+      sendJson(res, 200, sde.planetaryCatalog());
+    } else if (routeKey === 'GET /api/system-planets') {
+      if (!planets) throw new HttpError(503, '行星数据服务未启用');
+      const systemId = intParam(url.searchParams.get('system'), 'system');
+      if (!sde.systemById.has(systemId)) throw new HttpError(404, '未知星系');
+      sendJson(res, 200, { systemId, ...(await planets.systemPlanets(systemId)) });
     } else if (routeKey === 'GET /api/low-index') {
       // 某项活动的成本指数最低的星系（默认只看高安），方便挑一个安装任务便宜的地方
       const activity = url.searchParams.get('activity') ?? 'manufacturing';
@@ -424,13 +502,15 @@ async function main() {
   }
   const sde = new Sde(join(DATA_DIR, 'sde')).load();
   const market = new MarketDataService({ cacheDir: join(DATA_DIR, 'cache') });
+  const planets = new PlanetService({ cacheDir: join(DATA_DIR, 'cache') });
+  const esi = new EsiService({ dataDir: join(DATA_DIR, 'esi'), sde, planets });
   log(`SDE ${sde.meta.release} 已加载：${sde.meta.counts.blueprints} 张蓝图，${sde.meta.counts.pi} 个行星配方，${sde.meta.counts.reprocess} 种可提炼原料`);
 
   const hot = new HotProductsService({ sde, cacheDir: join(DATA_DIR, 'cache') });
   const workspace = new WorkspaceStore({ file: join(DATA_DIR, 'workspace.json') });
   const accessLog = createAccessLogger({ accessLog: args.accessLog, accessLogFile: args.accessLogFile, logger: log });
   if (args.accessLog) log(`访问日志：${args.accessLogFile ? `写入 ${args.accessLogFile}` : '输出到当前终端'}`);
-  const handle = createHandler({ sde, market, hot, logger: log, accessLog, workspace });
+  const handle = createHandler({ sde, market, planets, esi, hot, logger: log, accessLog, workspace });
   const server = createServer((req, res) => void handle(req, res));
 
   const port = await listen(server, args.host, args.port);

@@ -1,6 +1,8 @@
 /** 各标签页的渲染。只把计算结果画到页面上，不保存状态；用户的操作通过 actions 回调交给 app.js。 */
 import { clamp, fmtDuration, fmtInt, fmtIsk, fmtPct, fmtQty, fmtSigned, fmtUnit, fmtVol, h } from './format.js';
-import { CLASS_LABELS, PI_COLONY, PI_P0_PLANETS, REFINE_FAMILIES, allocateByShare, mineralBuyRatio, planetaryScheduleForPlanets, planetsForPi, volumeLimits } from './rules.js';
+import { CLASS_LABELS, PI_P0_PLANETS, REFINE_FAMILIES, allocateByShare, mineralBuyRatio, volumeLimits } from './rules.js';
+import { planetaryPlanNodes } from './planetary-view.js';
+import { groupIntermediates } from './intermediates.js';
 import { sourceCandidates } from './refine.js';
 
 const KIND_LABEL = { manufacture: '制造', reaction: '反应', pi: '行星' };
@@ -383,8 +385,8 @@ function planetaryBlocks(result, { showOwn = false, p1 = null } = {}) {
         'p',
         { class: 'hint' },
         isP1
-          ? '一级占比 = 该产物需求数量 ÷ 一级行星产物需求总量（一级产物配方都相同，按数量、周期或设施工时算结果一致）。填写星球总数后按占比取整分配，合计等于总数；占比不足一颗的产物可能是 0 颗（悬停可看精确值）。这个总数只用于一级产物之间，与产线排布里的星球数无关。成本小计含下级产物与 P0 行星原料采购，各层不能相加。'
-          : '成本小计含下级产物与 P0 行星原料采购，各层不能相加；P0 行星原料与产线排布见本页下方。',
+          ? '一级占比 = 该产物需求数量 ÷ 一级行星产物需求总量（一级产物配方都相同，按数量、周期或设施工时算结果一致）。填写星球总数后按占比取整分配，合计等于总数；占比不足一颗的产物可能是 0 颗（悬停可看精确值）。这个总数只用于一级产物之间。成本小计含下级产物与 P0 行星原料采购，各层不能相加。'
+          : '成本小计含下级产物与 P0 行星原料采购，各层不能相加；P0 行星原料见本页下方。',
       ),
     );
   });
@@ -421,7 +423,7 @@ export function renderRaw(container, result) {
       `行星原料（P0）${planetaryPurchases.length} 种不在此列出（合计 ${fmtIsk(planetaryTotal, { compact: false })} ISK，体积 ${fmtVol(planetaryVolume)}），详见“行星产物”页；含行星原料的外购物料合计 ${fmtIsk(total + planetaryTotal, { compact: false })} ISK、总体积 ${fmtVol(totalVolume + planetaryVolume)}。`,
     );
   }
-  if (result.planetary?.tiers?.length || result.planetary?.direct?.length) notes.push('行星产物（直接使用的行星材料、各级需求与产线排布）见“行星产物”页。');
+  if (result.planetary?.tiers?.length || result.planetary?.direct?.length) notes.push('行星产物（直接使用的行星材料、各级需求与 P0 原料）见“行星产物”页。');
   setContent(container,
     h('div', { class: 'pane-head' }, h('h2', null, '外购物料按类别'), h('span', { class: 'muted' }, `合计 ${fmtIsk(total, { compact: false })} ISK · ${directPurchases.length} 种 · 总体积 ${fmtVol(totalVolume)}${hasInventionMaterials ? '。发明用的数据核心、解码器已按物料汇总列入，金额同时计入成本构成的“发明（T2 蓝图）”' : ''}`)),
     h('div', { class: 'bars' }, ...groups.map((g) => barRow({ name: g.label, value: g.cost, max: largest, share: total > 0 ? g.cost / total : 0 }))),
@@ -461,13 +463,7 @@ export function renderIntermediates(container, result) {
     setContent(container, h('div', { class: 'empty' }, '没有自制的中间产物。工艺树里的中间物品都是直接购买的，或者只有行星开发产物（见“行星产物”页）。'));
     return;
   }
-  const groups = [
-    ['reaction', '一级反应产物（moon_processed）', '一级反应', (item) => item.k === 'reaction' && item.cls === 'moon_processed'],
-    ['reaction', '二级反应产物（moon_advanced）', '二级反应', (item) => item.k === 'reaction' && item.cls !== 'moon_processed'],
-    ['manufacture', '制造的中间产物（组件等）', '制造', (item) => item.k === 'manufacture'],
-  ]
-    .map(([k, label, short, test]) => ({ label, short, items: items.filter(test) }))
-    .filter((group) => group.items.length);
+  const groups = groupIntermediates(items);
   const sum = (list, key) => list.reduce((total, item) => total + item[key], 0);
   const spanText = (seconds) => {
     if (seconds == null || !Number.isFinite(seconds) || seconds <= 0) return '—';
@@ -522,18 +518,12 @@ export function renderIntermediates(container, result) {
 // ---- 行星产物 ---------------------------------------------------------------------
 /** 行星产物层级顺序（四级→一级） */
 const PI_TIER_ORDER = ['pi4', 'pi3', 'pi2', 'pi1'];
-/** 各层级使用的设施：一级用基础工业设施，二、三级用高级工业设施，四级用高科技工业设施（只能建在贫瘠 / 温和行星）。 */
-const PI_FACILITY_LABEL = { pi1: '基础工业设施', pi2: '高级工业设施', pi3: '高级工业设施', pi4: '高科技工业设施' };
-/** 上下游设施配比里各层级的称呼 */
-const PI_FACILITY_SHORT = { pi4: '四级高科技设施', pi3: '三级高级设施', pi2: '二级高级设施', pi1: '一级基础设施' };
-const PI_DAYS_OPTIONS = [1, 3, 7, 30];
-
 /**
  * 「行星产物」页：
  *  - 成品配方直接使用的行星材料（按 P4→P3→P2→P1 层级分组，标出用于哪些成品）；
  *  - 自产行星产物按层级的数量、周期与成本；
- *  - 所需行星原料（P0）与日均采集量；
- *  - 产线排布：按生产天数算基础工业设施 / 高级工业设施数量，以及每 1 座设施的上下游配比。
+ *  - 所需行星原料（P0）总需求；
+ *  - 角色行星规划：按角色记录每颗星球在哪、造什么（不算产量和设施数）。
  * 计算数据来自 engine.js 的 summarizePlanetary()。
  */
 export function renderPlanetary(container, result, state = {}, actions = {}) {
@@ -541,11 +531,6 @@ export function renderPlanetary(container, result, state = {}, actions = {}) {
   const tiers = planetary.tiers ?? [];
   const direct = planetary.direct ?? [];
   const p0 = planetary.p0 ?? [];
-  const days = Math.max(1, Math.round(Number(state.planetaryDays) || 1));
-  if (!tiers.length && !direct.length && !p0.length) {
-    setContent(container, h('div', { class: 'empty' }, '当前生产清单没有使用行星产物。'));
-    return;
-  }
   const nameTd = (item) => h('td', null, h('span', { class: 'zh' }, item.zh || item.en || `#${item.id}`), item.en && item.en !== item.zh ? h('span', { class: 'en' }, item.en) : null);
   const consumerText = (consumers) => consumers.map((c) => `${c.zh || c.en || `#${c.id}`} ${fmtQty(c.qty)}`).join('；');
   const sections = [];
@@ -623,30 +608,18 @@ export function renderPlanetary(container, result, state = {}, actions = {}) {
     sections.push(h('p', { class: 'hint' }, '当前行星材料都是直接购买的，没有自产行星产物，因此没有行星产物产线。'));
   }
 
-  // 手动设定了星球数时，先按各产物设施工时占比分配设施、反推完成时间（供 P0 日均与产线排布共同使用）
-  const manualPlanets = Number(state.planetaryPlanets) > 0 ? Math.floor(Number(state.planetaryPlanets)) : null;
-  const flatItems = tiers.flatMap((tier) => tier.items.map((item) => ({ tier, item })));
-  const activeFlat = flatItems.filter(({ item }) => (item.facilityHours ?? 0) > 0);
-  const planetSchedule = manualPlanets
-    ? planetaryScheduleForPlanets(activeFlat.map(({ item }) => ({ facility: item.facility, facilityHours: item.facilityHours })), manualPlanets)
-    : null;
-  const planetPlan = new Map(); // 手动星球数模式下：item -> { facilities, time }
-  if (planetSchedule?.feasible) activeFlat.forEach(({ item }, index) => planetPlan.set(item, { facilities: planetSchedule.facilities[index], time: planetSchedule.times[index] }));
-  const displayDays = planetSchedule?.feasible ? planetSchedule.days : days;
-
-  // 3) 所需行星原料（P0）
+  // 3) 所需行星原料（P0）总需求
   if (p0.length) {
     const p0Total = p0.reduce((sum, item) => sum + item.qty, 0);
     sections.push(
-      h('div', { class: 'pane-head' }, h('h2', null, '所需行星原料（P0）'), h('span', { class: 'muted' }, `${p0.length} 种 · 总需求 ${fmtQty(p0Total)} · 按 ${fmtQty(Math.round(displayDays * 100) / 100)} 天日均 ${fmtQty(p0Total / displayDays)}`)),
+      h('div', { class: 'pane-head' }, h('h2', null, '所需行星原料（P0）'), h('span', { class: 'muted' }, `${p0.length} 种 · 总需求 ${fmtQty(p0Total)}`)),
       h('div', { class: 'group' },
         table(
-          [['行星原料'], ['总需求数量', true], [`日均采集量（${fmtQty(Math.round(displayDays * 100) / 100)} 天）`, true], ['用于一级产物'], ['可生产的星球类型']],
+          [['行星原料'], ['总需求数量', true], ['用于一级产物'], ['可生产的星球类型']],
           p0.map((item) =>
             h('tr', null,
               nameTd({ id: item.id, zh: item.zh, en: item.en }),
               h('td', { class: 'num' }, fmtQty(item.qty)),
-              h('td', { class: 'num' }, fmtQty(item.qty / displayDays)),
               h('td', { class: 'consumers' }, consumerText(item.consumers)),
               h('td', null, (PI_P0_PLANETS[item.id] ?? []).join('、') || '—'),
             ),
@@ -656,118 +629,22 @@ export function renderPlanetary(container, result, state = {}, actions = {}) {
     );
   }
 
-  // 4) 产线排布：按生产天数算设施数量，或按设定的星球数推算各产物的制造时间
-  if (tiers.length) {
-    const periodHours = days * 24;
-    const facilitiesOf = (item) => {
-      if (planetSchedule) return planetPlan.get(item)?.facilities ?? 0;
-      const hours = item.facilityHours ?? 0;
-      return hours > 0 ? Math.max(1, Math.ceil(hours / periodHours - 1e-9)) : 0;
-    };
-    const sumFacilities = (tier) => tier.items.reduce((sum, item) => sum + facilitiesOf(item), 0);
-    const basicTotal = tiers.filter((t) => t.cls === 'pi1').reduce((sum, t) => sum + sumFacilities(t), 0);
-    const advancedTotal = tiers.filter((t) => t.cls === 'pi2' || t.cls === 'pi3').reduce((sum, t) => sum + sumFacilities(t), 0);
-    const highTechTotal = tiers.filter((t) => t.cls === 'pi4').reduce((sum, t) => sum + sumFacilities(t), 0);
-    const colony = planetSchedule?.feasible ? planetSchedule.colony : planetsForPi({ basic: basicTotal, advanced: advancedTotal, highTech: highTechTotal });
-    const p0Total = p0.reduce((sum, item) => sum + item.qty, 0);
-    const dayButtons = h(
-      'div',
-      { class: 'segmented', role: 'group', 'aria-label': '生产天数' },
-      ...PI_DAYS_OPTIONS.map((value) =>
-        h('button', { type: 'button', class: !manualPlanets && value === days ? 'is-active' : null, onclick: () => actions.setPlanetaryDays?.(value) }, `${value} 天`)),
-    );
-    const planetInput = h('input', {
-      type: 'number',
-      min: '1',
-      max: '9999',
-      step: '1',
-      class: 'planet-count-input',
-      'aria-label': '手动设定星球数',
-      title: '输入你实际可用的星球数，按它推算各产物的制造时间（留空则回到按天数算）',
-      onchange: () => {
-        const n = Math.floor(Number(planetInput.value));
-        actions.setPlanetaryPlanets?.(planetInput.value === '' || !Number.isFinite(n) || n <= 0 ? null : n);
-      },
-    });
-    planetInput.value = manualPlanets == null ? '' : String(manualPlanets);
-    const timeText = (dayValue) => {
-      if (!Number.isFinite(dayValue)) return '—';
-      if (dayValue < 1) return `${fmtQty(Math.round(dayValue * 24 * 10) / 10)} 小时`;
-      return `${fmtQty(Math.round(dayValue * 100) / 100)} 天`;
-    };
-    const layoutSummary = planetSchedule
-      ? planetSchedule.feasible
-        ? [
-            `按 ${fmtInt(manualPlanets)} 颗星球排产（各产物按设施工时占比分配设施、尽量同时完工）：可容纳 基础工业设施 ${fmtInt(basicTotal)} 座（P0→一级）、高级工业设施 ${fmtInt(advancedTotal)} 座（二、三级）、高科技工业设施 ${fmtInt(highTechTotal)} 座（四级，只能建在贫瘠 / 温和行星）；全部产物完成约需 ${fmtQty(Math.round(planetSchedule.days * 100) / 100)} 天，P0 行星原料日均采集 ${fmtQty(p0Total / planetSchedule.days)} 单位。`,
-            `占用约 ${fmtInt(colony.planets)} 颗星球（≤ 设定 ${fmtInt(manualPlanets)} 颗；指挥中心升级 V：CPU ${fmtQty(colony.cpu)} / ${fmtQty(PI_COLONY.commandCenter.cpu)} tf，电网 ${fmtQty(colony.power)} / ${fmtQty(PI_COLONY.commandCenter.power)} MW，含发射台，不含采集器与链路）。各产物制造时间见下表。`,
-          ].join('')
-        : `按 ${fmtInt(manualPlanets)} 颗星球排产：每种产物至少 1 座设施就需要 ${fmtInt(planetSchedule.minPlanets)} 颗星球，当前星球数放不下；请增加星球数，或减少生产清单里的行星产物。`
-      : [
-          `按 ${fmtQty(days)} 天完成全部生产量（满负荷连续生产）：需要 基础工业设施 ${fmtInt(basicTotal)} 座（P0→一级）、高级工业设施 ${fmtInt(advancedTotal)} 座（二、三级）、高科技工业设施 ${fmtInt(highTechTotal)} 座（四级，只能建在贫瘠 / 温和行星）；P0 行星原料日均采集 ${fmtQty(p0Total / days)} 单位（总需求 ${fmtQty(p0Total)} ÷ ${fmtQty(days)} 天）。`,
-          colony.planets
-            ? `估算约需 ${fmtInt(colony.planets)} 颗星球（指挥中心升级 V：CPU ${fmtQty(colony.cpu)} / ${fmtQty(PI_COLONY.commandCenter.cpu)} tf，电网 ${fmtQty(colony.power)} / ${fmtQty(PI_COLONY.commandCenter.power)} MW，已按每颗星球至少 1 座发射台计入；不含采集器与设施间链路）。`
-            : '',
-          '设施数按每种产物独立产线向上取整；采集器数量取决于星球资源与采集头，不按配方估算。',
-        ].join('');
-    sections.push(
-      h('div', { class: 'pane-head' }, h('h2', null, '产线排布'), h('div', { class: 'cycle-controls' }, dayButtons, h('label', { class: 'inline-field' }, '或按星球数', planetInput))),
-      h('p', { class: 'hint', style: planetSchedule && !planetSchedule.feasible ? { color: 'var(--warning)' } : null }, layoutSummary),
-    );
-    for (const tier of tiers) {
-      const tierFacilities = sumFacilities(tier);
-      const tierHours = tier.items.reduce((sum, item) => sum + (item.facilityHours ?? 0), 0);
-      const head = [['产物'], ['周期数', true], ['单周期耗时', true], ['设施工时（设施·小时）', true]];
-      if (manualPlanets) head.push(['分配设施数', true], ['制造时间', true]);
-      else head.push([`所需设施数（${fmtQty(days)} 天）`, true]);
-      sections.push(
-        h('div', { class: 'group' },
-          h('h3', null, `${tier.label}（${PI_FACILITY_LABEL[tier.cls] ?? '工业设施'}）`, h('span', { class: 'muted' }, `${tier.items.length} 种 · ${fmtInt(tierFacilities)} 座 · 工时 ${fmtQty(tierHours)} 设施·小时`)),
-          table(
-            head,
-            tier.items.map((item) => {
-              const cells = [
-                nameTd(item),
-                h('td', { class: 'num' }, fmtQty(item.cycles)),
-                h('td', { class: 'num' }, item.time != null ? fmtDuration(item.time) : '—'),
-                h('td', { class: 'num' }, item.facilityHours != null ? fmtQty(item.facilityHours) : '—'),
-                h('td', { class: 'num' }, fmtInt(facilitiesOf(item))),
-              ];
-              if (manualPlanets) cells.push(h('td', { class: 'num' }, timeText(planetPlan.get(item)?.time)));
-              return h('tr', null, ...cells);
-            }),
-          ),
-        ),
-      );
-    }
-    if (manualPlanets) sections.push(h('p', { class: 'hint' }, '制造时间 = 设施工时 ÷（分配设施数 × 24 小时）；设施数按各产物设施工时占比分配并向上取整，使各产物完成时间接近。'));
-
-    sections.push(h('div', { class: 'pane-head' }, h('h2', null, '上下游设施配比'), h('span', { class: 'muted' }, '每 1 座该设施满负荷连续生产需要搭配的上游设施与 P0 消耗，与生产数量无关')));
-    for (const tier of tiers) {
-      const items = tier.items.filter((item) => item.ratio);
-      if (!items.length) continue;
-      const lowerTiers = { pi4: ['pi3', 'pi2', 'pi1'], pi3: ['pi2', 'pi1'], pi2: ['pi1'], pi1: [] }[tier.cls] ?? [];
-      sections.push(
-        h('div', { class: 'group' },
-          h('h3', null, tier.label, h('span', { class: 'muted' }, `${items.length} 种`)),
-          table(
-            [['产物'], ['设施'], ['每小时产能', true], ['每 1 座设施需要搭配的上游设施（满负荷）'], ['P0 采集量/小时', true]],
-            items.map((item) => {
-              const ratio = item.ratio;
-              const parts = lowerTiers.filter((cls) => (ratio[cls] ?? 0) > 0.005).map((cls) => `${PI_FACILITY_SHORT[cls]} ${fmtQty(ratio[cls])} 座`);
-              return h('tr', null,
-                nameTd(item),
-                h('td', null, PI_FACILITY_LABEL[tier.cls] ?? '工业设施'),
-                h('td', { class: 'num' }, fmtQty(ratio.capacityPerHour)),
-                h('td', null, parts.length ? parts.join('、') : '无（直接由采集的 P0 加工）'),
-                h('td', { class: 'num' }, fmtQty(ratio.p0PerHour)),
-              );
-            }),
-          ),
-        ),
-      );
-    }
-    sections.push(h('p', { class: 'hint' }, '配比按配方满负荷连续生产计算：上游设施数 = 该设施每小时的原料消耗 ÷ 上游产物的每小时产能；一级基础设施每小时消耗 6,000 P0。采集器数量取决于星球资源与采集头，不由配方确定。'));
+  if (!tiers.length && !direct.length && !p0.length) {
+    sections.push(h('div', { class: 'empty' }, '当前生产清单没有使用行星产物。'));
   }
+
+  const globalCharacters = state.characters ?? [];
+  const selectedIds = new Set(Array.isArray(state.planetaryPlan?.selectedIds) ? state.planetaryPlan.selectedIds : globalCharacters.map((char) => char.id));
+  sections.push(
+    ...planetaryPlanNodes({
+      characters: globalCharacters.filter((char) => selectedIds.has(char.id)),
+      availableCharacters: globalCharacters.filter((char) => !selectedIds.has(char.id)),
+      plan: state.planetaryPlan,
+      catalog: state.planetaryCatalog ?? null,
+      planetsBySystem: state.planetsBySystem,
+      actions,
+    }),
+  );
 
   setContent(container, ...sections);
 }
@@ -1263,7 +1140,7 @@ export function renderCost(container, result, name) {
       ? [h('p', { class: 'hint' }, '发明用的数据核心、解码器已按物料汇总在“原材料汇总”页；蓝图拷贝费与发明作业费已计入上方的“发明（T2 蓝图）”。')]
       : []),
     ...(result.planetary?.tiers?.length || result.planetary?.direct?.length
-      ? [h('p', { class: 'hint' }, '行星产物、直接使用的行星材料、各级成本与产线排布见“行星产物”页。')]
+      ? [h('p', { class: 'hint' }, '行星产物、直接使用的行星材料、各级成本与 P0 原料见“行星产物”页。')]
       : []),
   );
 }

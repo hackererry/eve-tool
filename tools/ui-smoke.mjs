@@ -6,11 +6,12 @@
  * 把 window.fetch 换成快照，然后模拟一串真实操作：搜索、改数量、切换标签页、切换获取方式、保存设置等。
  * 单元测试覆盖不到“点了按钮没反应”这类问题，这个脚本是用来补这一块的。
  *
- *   npm run test:ui            需要本机装有 Chrome / Edge / Chromium；可用环境变量 BROWSER 指定可执行文件
+ *   npm run test:ui            需要本机装有 Chrome / Edge / Chromium（也认 Playwright 缓存里的 chrome-headless-shell）；
+ *                              可用环境变量 BROWSER 指定可执行文件
  */
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { homedir, tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { HUBS } from '../src/prices.mjs';
@@ -73,12 +74,56 @@ function buildSnapshot() {
   return {
     useRealPrices: useRealPrices && real === ids.size,
     snapshot: {
-      meta: { sde: sde.meta, hubs, industry: sde.industry, counts: { products: sde.searchIndex.length }, __types: types },
+      meta: { sde: sde.meta, hubs, industry: sde.industry, esiSkills: sde.esiSkillMap(), counts: { products: sde.searchIndex.length }, __types: types },
       products,
       prices,
       adjusted,
       indices,
       systems: sde.searchSystems('jita', 5),
+      planetaryCatalog: sde.planetaryCatalog(),
+      // 固定两颗粒子星球：温和行星可以产 P1，也适合四级产物；熔岩行星不能产 P1 水、也不适合四级产物
+      planetsBySystem: {
+        [HUB_SYSTEM]: [
+          { id: 40000101, name: 'Jita I', typeId: 11, typeName: '温和行星' },
+          { id: 40000102, name: 'Jita II', typeId: 2015, typeName: '熔岩行星' },
+        ],
+        30000144: [
+          { id: 40000201, name: 'Perim I', typeId: 2016, typeName: '贫瘠行星' },
+        ],
+      },
+      esi: {
+        linked: {
+          characterId: 90000001,
+          name: 'ESI角色',
+          scopes: ['esi-skills.read_skills.v1', 'esi-assets.read_assets.v1', 'esi-planets.manage_planets.v1'],
+          missingScopes: [],
+          needsReauth: false,
+          lastError: null,
+          sections: { skills: { at: null, error: null, hasData: false }, assets: { at: null, error: null, hasData: false }, planets: { at: null, error: null, hasData: false } },
+        },
+        // 额外 11 个只关联、未同步的角色：连同 ESI角色 共 12 个，加上手动角色后超过原来的 12 人上限
+        extraLinked: Array.from({ length: 11 }, (_, i) => ({
+          characterId: 90000101 + i,
+          name: `同步角色${i + 1}`,
+          scopes: ['esi-skills.read_skills.v1', 'esi-assets.read_assets.v1', 'esi-planets.manage_planets.v1'],
+          missingScopes: [],
+          needsReauth: false,
+          lastError: null,
+          sections: { skills: { at: null, error: null, hasData: false }, assets: { at: null, error: null, hasData: false }, planets: { at: null, error: null, hasData: false } },
+        })),
+        snapshot: {
+          characterId: 90000001,
+          name: 'ESI角色',
+          sections: {
+            skills: { at: '2027-01-01T00:00:00.000Z', data: { levels: { 3380: 5, 3387: 4, 2495: 3 }, names: { 3380: { en: 'Industry', zh: '工业理论' }, 3387: { en: 'Mass Production', zh: '批量生产学' }, 2495: { en: 'Interplanetary Consolidation', zh: '行星统筹管理学' } } }, error: null },
+            assets: { at: '2027-01-01T00:00:00.000Z', data: { totals: { 20419: 1 }, pages: 1, items: 1, holdings: [{ typeId: 20419, locationId: 60003760, location: '吉他 IV - 海军集会所', qty: 1 }] }, error: null },
+            planets: { at: '2027-01-01T00:00:00.000Z', data: { colonies: [
+              { planetId: 40000101, solarSystemId: HUB_SYSTEM, system: { id: HUB_SYSTEM, en: 'Jita', zh: '吉他', security: 0.95 }, upgradeLevel: 4, lastUpdate: '2027-01-01T00:00:00Z', numPins: 2, products: [{ id: 3645, tier: 'pi1' }], selectedProductId: 3645, selectedTier: 'pi1', extractedProducts: [{ id: 2268, en: 'Aqueous Liquids', zh: '水基液体' }] },
+              { planetId: 40000201, solarSystemId: 30000144, system: { id: 30000144, en: 'Perimeter', zh: '佩里', security: 1.0 }, upgradeLevel: 3, lastUpdate: '2027-01-01T00:00:00Z', numPins: 1, products: [{ id: 44, tier: 'pi2' }], selectedProductId: 44, selectedTier: 'pi2', extractedProducts: [] },
+            ] }, error: null },
+          },
+        },
+      },
       searchAll: sde.searchIndex.map((i) => ({ id: i.id, en: i.en, zh: i.zh, tech: i.tech })),
       lowIndex: { activity: 'manufacturing', stale: false, systems: lowIndex },
       // 热门成品榜单快照：23783 近 7 天很热但 30 天一般，用来验证排序切换
@@ -102,6 +147,21 @@ function buildSnapshot() {
       provider: useRealPrices ? 'fuzzwork' : 'fake',
     },
   };
+}
+
+/** Playwright 缓存里的无头 Chrome（chrome-headless-shell），版本新的在前。容器里往往只有它能用。 */
+function playwrightHeadlessShells() {
+  const dir = join(homedir(), '.cache', 'ms-playwright');
+  let entries;
+  try {
+    entries = readdirSync(dir);
+  } catch {
+    return [];
+  }
+  return entries
+    .filter((name) => name.startsWith('chromium_headless_shell-'))
+    .sort((a, b) => b.localeCompare(a, 'en', { numeric: true }))
+    .map((name) => join(dir, name, 'chrome-headless-shell-linux64', 'chrome-headless-shell'));
 }
 
 /** 找一个可用的 Chromium 系浏览器。 */
@@ -128,6 +188,7 @@ function findBrowser() {
     const probe = spawnSync(name, ['--version'], { encoding: 'utf8' });
     if (probe.status === 0) return name;
   }
+  for (const shell of playwrightHeadlessShells()) if (existsSync(shell)) return shell;
   return null;
 }
 
@@ -172,6 +233,8 @@ function main() {
       [
         '--headless=new',
         '--disable-gpu',
+        // Linux 上以 root 运行（常见于容器）时 Chromium 没有沙箱可用，不加这两项会直接退出
+        ...(process.platform === 'linux' && typeof process.getuid === 'function' && process.getuid() === 0 ? ['--no-sandbox', '--disable-dev-shm-usage'] : []),
         '--no-first-run',
         '--no-default-browser-check',
         `--user-data-dir=${join(workDir, 'profile')}`,

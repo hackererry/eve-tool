@@ -490,6 +490,11 @@ tfoot td { font-weight: 600; border-top: 1px solid var(--baseline); border-botto
 .plan-remove:hover { background: var(--surface-hover); color: var(--ink); }
 .plan-apply { width: 26px; height: 26px; padding: 0; border: 0; border-radius: 6px; background: none; color: var(--accent); font-size: 14px; line-height: 1; }
 .plan-apply:hover { background: var(--surface-hover); color: var(--accent-strong); }
+/* 批量按比例调整数量：倍数输入 + 应用 + 快捷倍数，窄屏自动换行 */
+.plan-scale { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; font-size: 12px; color: var(--ink-2); }
+.plan-scale-field { display: flex; align-items: center; gap: 4px; white-space: nowrap; }
+.plan-scale input { width: 64px; height: 26px; }
+.plan-scale-presets { display: flex; flex-wrap: wrap; gap: 4px; margin-left: auto; }
 .plan-bar { padding-bottom: 8px; }
 .plan-bar select { width: 100%; min-width: 0; }
 .plan-bar-actions { display: flex; flex-wrap: wrap; gap: 4px; }
@@ -594,7 +599,13 @@ tfoot td { font-weight: 600; border-top: 1px solid var(--baseline); border-botto
 
 /* ---- 热门成品排行榜 ------------------------------------------------------------- */
 .hot-overlay { position: fixed; inset: 0; z-index: 70; display: flex; align-items: center; justify-content: center; padding: 20px; background: rgba(0, 0, 0, 0.6); }
-.hot-dialog { display: flex; flex-direction: column; gap: 10px; width: min(960px, 100%); max-height: calc(100vh - 40px); padding: 16px 18px; background: var(--surface); border: 1px solid var(--border); border-radius: 12px; box-shadow: 0 12px 40px rgba(0, 0, 0, 0.5); }
+/*
+ * 面板宽度跟着列表走：最窄 960px，列表（含竖向滚动条）需要多宽就多宽，最宽到视口宽度，这样整张表不用横向滚动就能看全。
+ * 不支持 fit-content 的旧浏览器退回固定 960px。
+ */
+.hot-dialog { display: flex; flex-direction: column; gap: 10px; width: min(960px, 100%); width: fit-content; min-width: min(960px, 100%); max-width: 100%; max-height: calc(100vh - 40px); padding: 16px 18px; background: var(--surface); border: 1px solid var(--border); border-radius: 12px; box-shadow: 0 12px 40px rgba(0, 0, 0, 0.5); }
+/* 标题、说明、筛选条、提示行不参与面板的固有宽度（面板定宽后再排版），否则一句长说明就会把面板撑到最宽 */
+.hot-dialog > :not(.hot-table-wrap) { contain: inline-size; }
 .hot-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; }
 .hot-head h2 { margin: 0 0 2px; font-size: 17px; }
 .hot-head .hint { margin: 0; color: var(--ink-2); font-size: 12px; }
@@ -612,7 +623,12 @@ tfoot td { font-weight: 600; border-top: 1px solid var(--baseline); border-botto
 .hot-table th { position: sticky; top: 0; background: var(--surface); color: var(--ink-2); font-size: 12px; font-weight: 500; }
 .hot-table .num { text-align: right; font-variant-numeric: tabular-nums; }
 .hot-table tr.hot-group td { padding-top: 12px; background: var(--surface-hover); color: var(--accent-strong); font-size: 12px; font-weight: 600; text-align: left; }
-.hot-name { display: flex; flex-direction: column; gap: 1px; white-space: normal; min-width: 160px; }
+/*
+ * 「物品」列：中文名一行、英文名一行。窗口不够宽时靠这一列收窄（其余列都不折行），
+ * 所以单元格本身要允许折行 —— Chrome 按单元格自己的 white-space 算列的最小宽度，只改里层元素不起作用。
+ */
+.hot-table td.hot-name { white-space: normal; min-width: 160px; }
+.hot-name strong, .hot-name .en { display: block; }
 .hot-name .en { color: var(--ink-2); font-size: 11px; }
 .hot-notice { flex: none; min-height: 18px; margin: -4px 0 0; color: var(--ink-2); font-size: 12px; }
 .hot-notice.is-ok { color: var(--text-good); }
@@ -621,7 +637,7 @@ tfoot td { font-weight: 600; border-top: 1px solid var(--baseline); border-botto
 .hot-add.is-added:disabled { opacity: 1; color: var(--text-good); background: transparent; border-color: transparent; }
 @media (max-width: 640px) {
   .hot-overlay { padding: 0; }
-  .hot-dialog { width: 100%; max-height: 100vh; height: 100%; border-radius: 0; border: 0; }
+  .hot-dialog { width: 100%; min-width: 0; max-height: 100vh; height: 100%; border-radius: 0; border: 0; }
 }
 
 /* ---- 窄屏 ----------------------------------------------------------------------- */
@@ -680,6 +696,8 @@ tfoot td { font-weight: 600; border-top: 1px solid var(--baseline); border-botto
   .plan-name { padding: 6px 6px; }
   .plan-apply, .plan-remove { width: 34px; height: 34px; font-size: 16px; }
   .plan-vol { padding-left: 6px; }
+  .plan-scale input { width: 64px; height: 34px; font-size: 16px; }
+  .plan-scale .pill { height: 34px; padding: 0 12px; }
   .plan-history { max-height: 40vh; }
 
   input, select, textarea { font-size: 16px; }
@@ -753,3 +771,112 @@ tfoot td { font-weight: 600; border-top: 1px solid var(--baseline); border-botto
   .tile-hero { grid-column: auto; }
   .tile-hero .tile-value { font-size: 26px; }
 }
+
+/* 角色行星规划 */
+.planetary-add { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-bottom: 10px; }
+.planetary-char-input { width: 180px; max-width: 100%; height: 32px; }
+.planetary-cards { grid-template-columns: repeat(auto-fill, minmax(360px, 1fr)); }
+.planetary-card { align-content: start; }
+.planetary-char-name { display: flex; align-items: center; height: 30px; }
+.planetary-level-field { margin-left: auto; }
+.planetary-level { height: 28px; }
+.planetary-system { display: grid; gap: 4px; }
+.planetary-system .inline-field { width: 100%; gap: 6px; }
+.planetary-system-input { flex: 1 1 auto; min-width: 0; height: 30px; }
+.planetary-system-results { display: flex; flex-wrap: wrap; gap: 4px; }
+.planetary-system-results:empty { display: none; }
+.planetary-system-option { height: 26px; padding: 0 8px; font-size: 12px; border: 1px solid var(--border); border-radius: 4px; background: var(--surface); cursor: pointer; }
+.planetary-system-option:hover { border-color: var(--accent); }
+.planetary-slot { display: grid; grid-template-columns: auto minmax(0, 1fr) auto minmax(0, 1fr); gap: 6px; align-items: center; padding: 6px 0; border-top: 1px solid var(--border); }
+.planetary-slot select { min-width: 0; height: 28px; font-size: 12px; }
+.planetary-slot-label { font-size: 12px; font-weight: 600; white-space: nowrap; }
+.planetary-slot-note { grid-column: 1 / -1; display: flex; flex-wrap: wrap; gap: 4px 8px; font-size: 11px; }
+.planetary-warning { color: var(--warning); }
+.planetary-error { color: var(--warning); display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.planetary-product-empty { font-size: 12px; }
+
+@media (max-width: 720px) {
+  .planetary-cards { grid-template-columns: 1fr; gap: 8px; }
+  .planetary-slot { grid-template-columns: auto minmax(0, 1fr); }
+  .planetary-slot select { height: 32px; }
+  .planetary-level-field { width: 100%; margin-left: 0; }
+  .planetary-level { flex: 1 1 auto; height: 32px; }
+}
+
+/* 行星规划：每个槽位自带星系 */
+.planetary-slot { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.planetary-slot-head { grid-column: 1 / -1; display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.planetary-slot-head .planetary-slot-label { min-width: 48px; }
+.planetary-slot-head .planetary-system { flex: 1 1 240px; }
+.planetary-slot-head .planetary-system .inline-field { justify-content: flex-start; }
+.planetary-colony-info { flex: 1 1 100%; }
+
+/* 角色卡片可以折叠：标题行（名字、等级、移出、收起 / 展开）始终可见，其余内容收进 .planetary-card-body */
+.planetary-card-body { display: grid; gap: 10px; }
+.planetary-card-body > .planetary-system { margin-top: -4px; }
+.planetary-card-actions { display: flex; align-items: center; gap: 6px; }
+.planetary-fold-note { font-variant-numeric: tabular-nums; }
+/* 手机上名字独占一行；折叠时摘要放在名字右边，少占一行 */
+.planetary-card.is-collapsed .char-head .char-name { flex: 0 0 auto; }
+.planetary-card.is-collapsed .planetary-fold-note { flex: 1 1 0; min-width: 0; }
+
+/* ESI 角色游戏内已安排的殖民地：只读显示，没有下拉框 */
+.planetary-colony-tag { flex: none; display: inline-flex; align-items: center; height: 18px; padding: 0 7px; border: 1px solid var(--border); border-radius: 999px; font-size: 11px; font-weight: 600; color: var(--ink-2); white-space: nowrap; }
+.planetary-slot-head .planetary-colony-system { flex: 1 1 170px; min-width: 0; }
+.planetary-readonly { display: flex; align-items: center; min-width: 0; min-height: 28px; font-size: 12px; overflow-wrap: anywhere; }
+.planetary-slot-head .planetary-readonly { min-height: 30px; color: var(--ink); }
+/* 只读行的「层级 · 产物」占后两列，星球占第一列 */
+.planetary-colony-product { grid-column: 2 / -1; color: var(--ink); }
+
+/* ESI 角色与库存 */
+.esi-panel { display: grid; gap: 8px; }
+.esi-auth-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.esi-auth-actions code, .esi-panel code { font-size: 12px; word-break: break-all; }
+.esi-config { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding-top: 6px; }
+.esi-config input { height: 30px; width: 220px; max-width: 100%; }
+.esi-config-details summary { cursor: pointer; font-size: 12px; color: var(--muted); }
+.esi-sync-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.esi-character { border: 1px solid var(--border); border-radius: 8px; padding: 10px; display: grid; gap: 6px; background: var(--page); }
+.esi-character-head { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; }
+.esi-character-head button { margin-left: auto; }
+.esi-sync-times { display: flex; flex-wrap: wrap; gap: 4px 16px; font-size: 12px; color: var(--muted); }
+.esi-skill-list { display: flex; flex-wrap: wrap; gap: 4px 10px; padding-top: 6px; font-size: 12px; }
+.esi-skill { white-space: nowrap; }
+.esi-inventory-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; }
+
+@media (max-width: 720px) {
+  .planetary-slot { grid-template-columns: 1fr 1fr; }
+  .planetary-slot-head { grid-column: 1 / -1; }
+  .esi-character-head button { margin-left: 0; }
+  .esi-config input { width: 100%; }
+}
+
+/* 角色与库存：顶部按钮打开的面板 */
+.esi-overlay { position: fixed; inset: 0; z-index: 70; display: flex; align-items: flex-start; justify-content: center; padding: 30px 20px; background: rgba(0, 0, 0, 0.6); overflow: auto; }
+.esi-dialog { width: min(1080px, 100%); max-height: calc(100vh - 60px); overflow: auto; display: grid; gap: 10px; padding: 16px 18px; background: var(--surface); border: 1px solid var(--border); border-radius: 12px; box-shadow: 0 12px 40px rgba(0, 0, 0, 0.5); }
+.esi-panel-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; }
+.esi-panel-head .pane-head { margin: 0; }
+.esi-panel-head > .btn { flex: none; margin-left: auto; }
+.esi-dialog .esi-panel { margin: 0; }
+
+@media (max-width: 720px) {
+  .esi-overlay { padding: 0; }
+  .esi-dialog { width: 100%; max-height: 100vh; min-height: 100vh; border-radius: 0; border: 0; }
+}
+.esi-last-sync { font-size: 12px; color: var(--ink-2); white-space: nowrap; }
+
+/* 角色与库存：可折叠区块与材料分类 */
+.esi-role-fold, .esi-inventory-group { border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px; display: grid; gap: 8px; min-width: 0; }
+.esi-role-fold > summary, .esi-inventory-group > summary { list-style-position: outside; }
+.esi-fold-summary { cursor: pointer; display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 10px; font-size: 13px; }
+.esi-inventory-group { margin-bottom: 8px; }
+.esi-inventory-group .table-wrap { margin-top: 2px; }
+
+/* 角色与库存：已有数量的角色 / 位置明细 */
+.esi-owned-link { padding: 0; font: inherit; text-decoration: underline dotted; cursor: pointer; }
+.esi-owned-detail-row > td { background: var(--page); padding: 8px 10px; }
+.esi-owned-detail { display: grid; gap: 6px; font-size: 12px; }
+.esi-owned-char { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 12px; }
+.esi-owned-loc { color: var(--ink-2); }
+.esi-manual-list { display: grid; gap: 4px; }
+.esi-manual-char { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 13px; padding: 4px 0; border-top: 1px solid var(--border); }

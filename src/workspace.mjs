@@ -32,6 +32,7 @@ export function normalizeWorkspaceState(value) {
   if (isPlainObject(value.decisions)) out.decisions = value.decisions;
   out.system = isPlainObject(value.system) ? value.system : null;
   if (Array.isArray(value.characters)) out.characters = value.characters.filter(isPlainObject);
+  if (isPlainObject(value.planetaryPlan)) out.planetaryPlan = value.planetaryPlan;
   return out;
 }
 

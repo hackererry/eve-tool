@@ -1,12 +1,13 @@
 /** 页面逻辑：加载数据、保存状态、把设置和计算结果接到界面上。 */
-import { debounce, fmtIsk, fmtTime, h } from './format.js';
+import { debounce, fmtIsk, fmtQty, fmtTime, h } from './format.js';
 import { calculate } from './engine.js';
-import { defaultCharacter, defaultSettings, mergeSettings, mineralBuyRatio, normalizeCharacter, robustPrice, volumeLimits } from './rules.js';
+import { TASK_STAGE_KEYS, defaultCharacter, defaultSettings, linkedCharacter, mergeSettings, mineralBuyRatio, normalizeCharacter, robustPrice, scaleQuantity, skillsFromEsi, volumeLimits } from './rules.js';
 import { planSchedule } from './schedule.js';
 import { createSettingsForm } from './settings-form.js';
 import { initTooltip, renderCost, renderIntermediates, renderPlanetary, renderRaw, renderRefine, renderSummary, renderTree } from './view.js';
 import { renderPlan, renderPlanBar, renderProductPicker } from './plan-view.js';
 import { renderHotPanel, setHotNotice, syncHotAdded } from './hot-view.js';
+import { renderEsi } from './esi-view.js';
 import {
   PLANS_KEY,
   activePlan,
@@ -27,6 +28,7 @@ import {
   writePlanStore,
 } from './plans.js';
 import { renderSchedule, renderScheduleDraft } from './schedule-view.js';
+import { isInGameColonySlot, isCharacterCollapsed, normalizePlanetaryPlan, planForCharacter, productAllowedOnType, reconcileCharacter, setCharacterCollapsed, setCharacterPlan, slotsFromColonies } from './planetary-plan.js';
 
 const $ = (id) => document.getElementById(id);
 const STORAGE_KEY = 'eve-indy.settings.v1';
@@ -46,8 +48,10 @@ const state = {
   /** 合并后的全部节点，供计算引擎使用 */
   nodes: {},
   reprocess: { sources: {}, entries: {} },
-  /** 角色（已确认）：各自的技能等级，任务槽与时间加成由此推出 */
+  /** 全局角色名单（所有方案共用，含 ESI 关联角色和手动维护的角色） */
   characters: [],
+  /** 当前方案选中的全局角色 id 与负责阶段 */
+  planCharacters: [],
   /** 任务安排页里正在编辑但尚未确认的角色草稿；null 表示没有未应用的修改 */
   draftCharacters: null,
   /** 按角色排程的结果 */
@@ -62,10 +66,15 @@ const state = {
   settings: defaultSettings(),
   decisions: {},
   expanded: new Set(['r']),
-  /** 行星产物页按多少天排产（算所需设施数量用） */
-  planetaryDays: 1,
-  /** 行星产物页手动设定的星球数；有值时按星球数反推各产物制造时间 */
-  planetaryPlanets: null,
+  /** 角色行星规划：按角色记录等级、星系和各星球要造的产物（随工作区保存，不属于方案） */
+  planetaryPlan: normalizePlanetaryPlan(null),
+  /** 行星产物目录（P1–P4，按类型筛选 P1 用）；进入行星页时读取一次 */
+  planetaryCatalog: null,
+  /** 已取到的星系行星：星系 id -> { status, planets, error } */
+  planetsBySystem: new Map(),
+  /** ESI 已关联角色的本地快照与授权状态（只读；手动同步才更新） */
+  esi: { open: false, status: null, snapshots: new Map(), loaded: false, loading: false, error: null, syncing: false, linkedOpen: true, manualOpen: true, groupOpen: {}, ownedDetailId: null },
+  inventoryOnlyMissing: true,
   /** 行星产物页「一级产物星球总数」；有值时按各一级产物占一级产物需求总量的比例分配星球数 */
   planetaryP1Planets: null,
   tab: 'tree',
@@ -266,11 +275,12 @@ function loadSettings() {
 }
 
 const CHARACTERS_KEY = 'eve-indy.characters.v1';
+const PLANETARY_KEY = 'eve-indy.planetary-plan.v1';
 function loadCharacters() {
   try {
     const saved = JSON.parse(localStorage.getItem(CHARACTERS_KEY) ?? 'null');
     if (Array.isArray(saved) && saved.length) {
-      state.characters = saved.slice(0, 12).map(normalizeCharacter);
+      state.characters = saved.map(normalizeCharacter);
       return;
     }
   } catch {
@@ -279,30 +289,82 @@ function loadCharacters() {
   state.characters = [normalizeCharacter(defaultCharacter('角色 1'))];
 }
 
-const normalizeRoster = (characters) => characters.slice(0, 12).map(normalizeCharacter);
+const normalizeRoster = (characters) => characters.map(normalizeCharacter);
+
+/** 当前方案实际参与排程的角色：全局角色定义 + 本方案选择的阶段。 */
+function selectedCharacters() {
+  const byId = new Map(state.characters.map((char) => [char.id, char]));
+  const out = [];
+  for (const link of state.planCharacters ?? []) {
+    const char = byId.get(link.characterId);
+    if (!char) continue;
+    out.push(normalizeCharacter({ ...char, stages: link.stages }));
+  }
+  return out;
+}
+
+/** 当前方案里还没加入的全局角色，供“添加已有角色”下拉框使用。 */
+function availableGlobalCharacters() {
+  const selected = new Set((state.planCharacters ?? []).map((link) => link.characterId));
+  return state.characters.filter((char) => !selected.has(char.id));
+}
+
+/** 把当前方案的角色列表（含编辑后的技能和阶段）写回全局角色名单与方案选择。 */
+function applyPlanCharacters(nextList) {
+  const globalById = new Map(state.characters.map((char) => [char.id, char]));
+  const global = [...state.characters];
+  for (const edited of nextList) {
+    const existing = edited.id ? globalById.get(edited.id) : null;
+    if (existing) {
+      const normalized = normalizeCharacter({ ...existing, name: edited.name, skills: edited.skills, stages: existing.stages });
+      const index = global.findIndex((char) => char.id === existing.id);
+      if (index >= 0) global[index] = normalized;
+      globalById.set(normalized.id, normalized);
+    } else {
+      const created = normalizeCharacter({ ...edited, id: edited.id || defaultCharacter(edited.name).id });
+      global.push(created);
+      globalById.set(created.id, created);
+    }
+  }
+  state.characters = global;
+  state.planCharacters = nextList
+    .filter((char) => char.id)
+    .map((char) => ({ characterId: char.id, stages: TASK_STAGE_KEYS.filter((key) => (char.stages ?? []).includes(key)) }));
+}
 
 /** 当前标签页若在任务安排，只更新角色编辑区（卡片与确认栏），不重建整页。 */
 function refreshScheduleDraft() {
   return renderScheduleDraft($('pane-schedule'), {
-    characters: state.draftCharacters ?? state.characters,
+    characters: state.draftCharacters ?? selectedCharacters(),
+    availableCharacters: availableGlobalCharacters(),
     draftDirty: !!state.draftCharacters,
     setCharacters: editCharacters,
+    addExistingCharacter,
     applyCharacters: commitCharacters,
     discardCharacters: discardCharacterChanges,
   });
 }
 
+/** 从全局角色名单把已维护好的角色加入当前方案。 */
+function addExistingCharacter(characterId) {
+  const char = state.characters.find((c) => c.id === characterId);
+  if (!char) return;
+  const current = state.draftCharacters ?? selectedCharacters();
+  if (current.some((c) => c.id === characterId)) return;
+  editCharacters([...current, char]);
+}
+
 /** 任务安排页里编辑角色：只写入草稿并更新角色卡片区，不重算排程也不重绘时间轴；等用户点确认才生效。 */
 function editCharacters(characters) {
   const next = normalizeRoster(characters);
-  state.draftCharacters = JSON.stringify(next) === JSON.stringify(state.characters) ? null : next;
+  state.draftCharacters = JSON.stringify(next) === JSON.stringify(selectedCharacters()) ? null : next;
   if (!refreshScheduleDraft()) renderPane();
 }
 
-/** 把草稿角色提交为正式角色，保存并重新生成任务安排。 */
+/** 把草稿角色提交：技能等写回全局角色名单，方案只保存选中的角色和负责阶段。 */
 function commitCharacters() {
   if (!state.draftCharacters) return;
-  state.characters = state.draftCharacters;
+  applyPlanCharacters(state.draftCharacters);
   state.draftCharacters = null;
   try {
     localStorage.setItem(CHARACTERS_KEY, JSON.stringify(state.characters));
@@ -325,6 +387,7 @@ function persistNow() {
   try {
     localStorage.setItem(STORAGE_KEY, JSON.stringify({ settings: state.settings, hubId: state.hubId, products: state.products, decisions: state.decisions, system: state.system }));
     localStorage.setItem(CHARACTERS_KEY, JSON.stringify(state.characters));
+    localStorage.setItem(PLANETARY_KEY, JSON.stringify(state.planetaryPlan));
   } catch {
     /* 存不下就算了，不影响使用 */
   }
@@ -386,6 +449,7 @@ function workspaceStatePayload() {
     decisions: state.decisions,
     system: state.system,
     characters: state.characters,
+    planetaryPlan: state.planetaryPlan,
   };
 }
 
@@ -455,6 +519,7 @@ function cacheWorkspaceLocal(ws) {
         JSON.stringify({ settings: ws.state.settings ?? {}, hubId: ws.state.hubId, products: ws.state.products ?? [], decisions: ws.state.decisions ?? {}, system: ws.state.system ?? null }),
       );
       if (Array.isArray(ws.state.characters)) localStorage.setItem(CHARACTERS_KEY, JSON.stringify(ws.state.characters));
+      if (ws.state.planetaryPlan) localStorage.setItem(PLANETARY_KEY, JSON.stringify(ws.state.planetaryPlan));
     } catch {
       /* 本地存储不可用不影响使用服务器数据 */
     }
@@ -472,6 +537,9 @@ function cacheWorkspaceLocal(ws) {
 function applyWorkspace(ws) {
   state.workspaceRev = ws?.rev ?? 0;
   cacheWorkspaceLocal(ws);
+  if (ws?.state?.planetaryPlan) state.planetaryPlan = normalizePlanetaryPlan(ws.state.planetaryPlan);
+  if (Array.isArray(ws?.state?.characters)) state.characters = ws.state.characters.map(normalizeCharacter);
+  else loadCharacters();
   state.plans = loadPlanStore();
   state.draftCharacters = null;
   state.planEdit = null;
@@ -508,6 +576,8 @@ async function loadServerWorkspace() {
   if (!ws?.rev) return false;
   state.workspaceRev = ws.rev;
   cacheWorkspaceLocal(ws);
+  if (ws.state?.planetaryPlan) state.planetaryPlan = normalizePlanetaryPlan(ws.state.planetaryPlan);
+  if (Array.isArray(ws.state?.characters)) state.characters = ws.state.characters.map(normalizeCharacter);
   return true;
 }
 
@@ -539,7 +609,10 @@ async function refreshWorkspaceFromServer() {
 // ---- 计算 -----------------------------------------------------------------------
 function recalc() {
   syncHotAddedState();
-  if (!state.products.length || !Object.keys(state.nodes).length) return;
+  if (!state.products.length || !Object.keys(state.nodes).length) {
+    if (state.esi.open) renderEsiPanelSection();
+    return;
+  }
   const itemTimeSkills = state.meta.skills?.itemTimeSkills ?? null;
   const result = calculate({
     products: state.products,
@@ -556,7 +629,7 @@ function recalc() {
     volumeOf: state.volumeInfo.loaded ? (id) => state.volumes[Number(id)] ?? null : null,
     settings: state.settings,
     decisions: state.decisions,
-    characters: state.characters,
+    characters: selectedCharacters(),
     itemTimeSkills,
   });
   state.result = result;
@@ -567,7 +640,7 @@ function recalc() {
   rec.error = null;
   rec.data = null;
   rec.page = 0;
-  state.schedule = planSchedule(result.tasks, state.characters, itemTimeSkills, {
+  state.schedule = planSchedule(result.tasks, selectedCharacters(), itemTimeSkills, {
     allowSplit: !!state.settings.splitJobs,
     cycleDays: Number(state.settings.planCycleDays) || 0,
   });
@@ -587,6 +660,7 @@ function recalc() {
   renderPlanBarSection();
   renderProductPicker($('product-picker'), state, planActions());
   renderPane();
+  if (state.esi.open) renderEsiPanelSection();
 }
 
 function renderStatus(result) {
@@ -603,6 +677,484 @@ function renderStatus(result) {
   if (Object.values(result.refinePlans).some((plan) => !plan.converged)) notes.push('提炼方案迭代未完全收敛，显示的是已找到的最佳可行方案。');
   if (result.summary.excess > 0.005) notes.push(`余料盈余 ${fmtIsk(result.summary.excess)} ISK（多生产产物 / 副产品卖出后超出成本的部分）已单独计入利润，单件成本最低显示为 0。`);
   showStatus(notes.join(' ') || null);
+}
+
+// ---- 角色行星规划 -----------------------------------------------------------------
+function loadPlanetaryPlanLocal() {
+  try {
+    state.planetaryPlan = normalizePlanetaryPlan(JSON.parse(localStorage.getItem(PLANETARY_KEY) ?? 'null'));
+  } catch {
+    state.planetaryPlan = normalizePlanetaryPlan(null);
+  }
+}
+
+/** 保存行星规划：浏览器本地立即写入，服务器工作区稍后同步（不属于方案快照）。 */
+function savePlanetaryPlan() {
+  try {
+    localStorage.setItem(PLANETARY_KEY, JSON.stringify(state.planetaryPlan));
+  } catch {
+    /* 存不下就算了 */
+  }
+  queueWorkspaceSync();
+}
+
+let planetaryCatalogPromise = null;
+function ensurePlanetaryCatalog() {
+  if (state.planetaryCatalog) return Promise.resolve(state.planetaryCatalog);
+  if (planetaryCatalogPromise) return planetaryCatalogPromise;
+  planetaryCatalogPromise = api('/api/planetary/catalog')
+    .then((catalog) => {
+      state.planetaryCatalog = catalog;
+      reconcilePlanetaryPlan();
+      if (state.tab === 'planetary') renderPane();
+      return catalog;
+    })
+    .catch(() => null)
+    .finally(() => {
+      planetaryCatalogPromise = null;
+    });
+  return planetaryCatalogPromise;
+}
+
+/** 用已取到的各星系行星列表和产物目录校正所有角色的槽位；有变化才保存。 */
+function reconcilePlanetaryPlan() {
+  const ready = new Map();
+  for (const [id, data] of state.planetsBySystem) if (data?.status === 'ready') ready.set(id, data.planets);
+  let changed = false;
+  const characters = {};
+  for (const [charId, record] of Object.entries(state.planetaryPlan.characters ?? {})) {
+    const next = reconcileCharacter(record, { planetsBySystem: ready, catalog: state.planetaryCatalog });
+    if (JSON.stringify(next) !== JSON.stringify(record)) changed = true;
+    characters[charId] = next;
+  }
+  if (changed) {
+    state.planetaryPlan = { ...state.planetaryPlan, characters };
+    savePlanetaryPlan();
+  }
+}
+
+const planetRequests = new Map();
+/** 取某星系的行星（服务端优先读缓存）；同一星系同时只发一个请求。 */
+function loadSystemPlanets(system, { force = false } = {}) {
+  const id = system?.id;
+  if (!id) return Promise.resolve([]);
+  const existing = state.planetsBySystem.get(id);
+  if (!force && existing?.status === 'ready') return Promise.resolve(existing.planets);
+  if (!force && planetRequests.has(id)) return planetRequests.get(id);
+  state.planetsBySystem.set(id, { status: 'loading' });
+  if (state.tab === 'planetary') renderPane();
+  const request = api(`/api/system-planets?system=${encodeURIComponent(id)}`)
+    .then((data) => {
+      const planets = Array.isArray(data.planets) ? data.planets : [];
+      state.planetsBySystem.set(id, { status: 'ready', planets });
+      reconcilePlanetaryPlan();
+      if (state.tab === 'planetary') renderPane();
+      return planets;
+    })
+    .catch((err) => {
+      state.planetsBySystem.set(id, { status: 'error', error: err.message });
+      if (state.tab === 'planetary') renderPane();
+      return [];
+    })
+    .finally(() => {
+      planetRequests.delete(id);
+    });
+  planetRequests.set(id, request);
+  return request;
+}
+
+/** 修改某角色的规划记录并保存。mutate 收到一份可修改的副本，返回新记录。 */
+function updatePlanetaryRecord(charId, mutate) {
+  const current = planForCharacter(state.planetaryPlan, charId);
+  const copy = { ...current, slots: current.slots.map((slot) => ({ ...slot })) };
+  const next = mutate(copy) ?? copy;
+  state.planetaryPlan = setCharacterPlan(state.planetaryPlan, charId, next);
+  savePlanetaryPlan();
+}
+
+/** 第一次使用行星规划时，默认把当前全部全局角色加入；之后新角色需要在这里手动选择添加。 */
+function ensurePlanetarySelection() {
+  if (Array.isArray(state.planetaryPlan.selectedIds)) return;
+  // 默认只带入手动角色；ESI 角色由用户从全局角色下拉框手动添加
+  state.planetaryPlan = { ...state.planetaryPlan, selectedIds: state.characters.filter((char) => !char.esiId).map((char) => char.id) };
+  savePlanetaryPlan();
+}
+
+function addPlanetaryGlobalCharacter(characterId) {
+  const ids = Array.isArray(state.planetaryPlan.selectedIds) ? state.planetaryPlan.selectedIds : state.characters.map((char) => char.id);
+  if (ids.includes(characterId) || !state.characters.some((char) => char.id === characterId)) return;
+  state.planetaryPlan = { ...state.planetaryPlan, selectedIds: [...ids, characterId] };
+  savePlanetaryPlan();
+  renderPane();
+}
+
+function removePlanetaryCharacter(characterId) {
+  const ids = Array.isArray(state.planetaryPlan.selectedIds) ? state.planetaryPlan.selectedIds : state.characters.map((char) => char.id);
+  state.planetaryPlan = { ...state.planetaryPlan, selectedIds: ids.filter((id) => id !== characterId) };
+  savePlanetaryPlan();
+  renderPane();
+}
+
+function addPlanetaryCharacter(name) {
+  const value = String(name ?? '').trim().slice(0, 60);
+  if (!value) return;
+  const char = normalizeCharacter(defaultCharacter(value));
+  state.characters = [...state.characters, char];
+  try {
+    localStorage.setItem(CHARACTERS_KEY, JSON.stringify(state.characters));
+  } catch {
+    /* 存不下就算了 */
+  }
+  renderPane();
+  saveSettings();
+}
+
+/** 这个槽位是不是 ESI 角色游戏内已安排的殖民地：这种槽位只读，下面的调整操作一律不动它。 */
+function colonySlotLocked(charId, index) {
+  const char = state.characters.find((c) => c.id === charId);
+  return isInGameColonySlot(char, planForCharacter(state.planetaryPlan, charId).slots[index]);
+}
+
+/** 给某个槽位选择 / 更换星系：清空该槽位的星球和产物。 */
+function setPlanetarySlotSystem(charId, index, system) {
+  if (colonySlotLocked(charId, index)) return;
+  updatePlanetaryRecord(charId, (record) => {
+    const slot = record.slots[index];
+    if (!slot) return;
+    slot.system = system;
+    slot.planetId = null;
+    slot.productId = null;
+    slot.colony = null;
+  });
+  renderPane();
+  void loadSystemPlanets(system);
+}
+
+/** 给所有空槽位统一选星系（已有星球的槽位和游戏内殖民地不动）。 */
+function applySystemToEmptySlots(charId, system) {
+  const char = state.characters.find((c) => c.id === charId);
+  updatePlanetaryRecord(charId, (record) => {
+    for (const slot of record.slots) {
+      if (slot.planetId || isInGameColonySlot(char, slot)) continue;
+      slot.system = system;
+    }
+  });
+  renderPane();
+  void loadSystemPlanets(system);
+}
+
+function setPlanetarySlotPlanet(charId, index, planetId) {
+  if (colonySlotLocked(charId, index)) return;
+  const record = planForCharacter(state.planetaryPlan, charId);
+  const systemId = record.slots[index]?.system?.id;
+  const planets = state.planetsBySystem.get(systemId)?.planets ?? [];
+  const planet = planets.find((p) => p.id === planetId) ?? null;
+  updatePlanetaryRecord(charId, (record2) => {
+    const slot = record2.slots[index];
+    if (!slot) return;
+    slot.planetId = planetId;
+    slot.colony = null;
+    if (!planetId) {
+      slot.productId = null;
+      return;
+    }
+    // 换星球后，原来选的 P1 在新行星类型上做不了就清掉；P2–P4 保留
+    if (slot.productId && state.planetaryCatalog) {
+      const product = state.planetaryCatalog.products.find((p) => p.id === slot.productId);
+      if (!product || (product.tier === 'pi1' && !productAllowedOnType(product, planet?.typeName))) slot.productId = null;
+    }
+  });
+  renderPane();
+}
+
+function setPlanetarySlotTier(charId, index, tier) {
+  if (!['pi1', 'pi2', 'pi3', 'pi4'].includes(tier) || colonySlotLocked(charId, index)) return;
+  updatePlanetaryRecord(charId, (record) => {
+    const slot = record.slots[index];
+    if (!slot) return;
+    if (slot.tier !== tier) {
+      slot.tier = tier;
+      slot.productId = null;
+    }
+  });
+  renderPane();
+}
+
+function setPlanetarySlotProduct(charId, index, productId) {
+  if (colonySlotLocked(charId, index)) return;
+  updatePlanetaryRecord(charId, (record) => {
+    const slot = record.slots[index];
+    if (slot) slot.productId = productId;
+  });
+  renderPane();
+}
+
+// ---- ESI 角色与库存 -----------------------------------------------------------------
+let esiOverviewPromise = null;
+
+/** 把服务端快照里的技能和真实殖民地写进共用角色与行星规划；只处理还没应用过的新快照。 */
+function applyEsiSnapshotsToState(onlyIds = null) {
+  const status = state.esi.status;
+  if (!status?.characters?.length || !state.meta?.esiSkills) return;
+  const only = Array.isArray(onlyIds) && onlyIds.length ? new Set(onlyIds.map(Number)) : null;
+  let characters = state.characters.map((char) => ({ ...char, skills: { ...char.skills } }));
+  let draft = state.draftCharacters ? state.draftCharacters.map((char) => ({ ...char, skills: { ...char.skills } })) : null;
+  let rosterChanged = false;
+  let planChanged = false;
+
+  for (const linked of status.characters) {
+    if (only && !only.has(Number(linked.characterId))) continue;
+    let char = characters.find((c) => c.esiId === linked.characterId);
+    if (!char) {
+      char = linkedCharacter(linked.name, linked.characterId);
+      characters.push(char);
+      rosterChanged = true;
+    } else if (linked.name && char.name !== linked.name) {
+      char = normalizeCharacter({ ...char, name: linked.name, esiId: linked.characterId });
+      characters = characters.map((c) => (c.id === char.id ? char : c));
+      rosterChanged = true;
+    }
+    const snapshot = state.esi.snapshots.get(linked.characterId);
+    const skillsSection = snapshot?.sections?.skills;
+    const planetsSection = snapshot?.sections?.planets;
+    let record = planForCharacter(state.planetaryPlan, char.id);
+    let recordChanged = false;
+
+    if (skillsSection?.data?.levels && char.esiSkillsAt !== skillsSection.at) {
+      const mapped = skillsFromEsi(skillsSection.data, state.meta.esiSkills);
+      char = normalizeCharacter({ ...char, skills: mapped.skills, esiSkillsAt: skillsSection.at, esiId: linked.characterId });
+      characters = characters.map((c) => (c.id === char.id ? char : c));
+      if (draft) draft = draft.map((c) => (c.esiId === linked.characterId ? normalizeCharacter({ ...c, name: char.name, skills: mapped.skills, esiSkillsAt: skillsSection.at }) : c));
+      record = { ...record, level: mapped.planetaryLevel, slots: record.slots.map((slot) => ({ ...slot })) };
+      recordChanged = true;
+      rosterChanged = true;
+    }
+    if (planetsSection?.data?.colonies && record.coloniesAt !== planetsSection.at) {
+      const colonies = planetsSection.data.colonies;
+      // 游戏内殖民地占前几个槽位（只读），其余槽位放回原来的手动安排
+      const slots = slotsFromColonies(colonies, record.slots);
+      const level = record.level;
+      record = {
+        ...record,
+        slots,
+        coloniesAt: planetsSection.at,
+        level: colonies.length ? Math.max(level, Math.min(5, colonies.length - 1)) : level,
+      };
+      recordChanged = true;
+    }
+    if (recordChanged) {
+      state.planetaryPlan = setCharacterPlan(state.planetaryPlan, char.id, record);
+      planChanged = true;
+    }
+  }
+
+  if (rosterChanged) {
+    state.characters = characters;
+    if (draft) state.draftCharacters = draft;
+    try {
+      localStorage.setItem(CHARACTERS_KEY, JSON.stringify(state.characters));
+    } catch {
+      /* 存不下就算了 */
+    }
+  }
+  if (planChanged) savePlanetaryPlan();
+  if (rosterChanged) {
+    saveSettings();
+    renderPlanBarSection();
+  }
+}
+
+let esiIdentityPromise = null;
+/** 启动时只读服务端本地保存的已关联身份，把全部 ESI 角色补进全局角色名单（不访问 ESI）。 */
+function mergeEsiLinkedIdentities() {
+  if (esiIdentityPromise) return esiIdentityPromise;
+  esiIdentityPromise = (async () => {
+    try {
+      const status = await api('/api/esi/status');
+      state.esi.status = status;
+      const characters = [...state.characters];
+      let changed = false;
+      for (const linked of status?.characters ?? []) {
+        if (characters.some((char) => char.esiId === linked.characterId)) continue;
+        const index = characters.findIndex((char) => char.id === `esi-${linked.characterId}`);
+        if (index >= 0) {
+          characters[index] = normalizeCharacter({ ...characters[index], name: characters[index].name || linked.name, esiId: linked.characterId });
+        } else {
+          characters.push(linkedCharacter(linked.name, linked.characterId));
+        }
+        changed = true;
+      }
+      if (!changed) return;
+      state.characters = characters;
+      try {
+        localStorage.setItem(CHARACTERS_KEY, JSON.stringify(state.characters));
+      } catch {
+        /* 存不下就算了 */
+      }
+      queueWorkspaceSync();
+    } catch {
+      /* 服务端未启用 ESI 或不可用时忽略，任务安排 / 行星规划仍可用已有角色 */
+    } finally {
+      esiIdentityPromise = null;
+    }
+  })();
+  return esiIdentityPromise;
+}
+
+async function loadEsiOverview({ applyIds = null } = {}) {
+  if (esiOverviewPromise) return esiOverviewPromise;
+  state.esi.loading = true;
+  esiOverviewPromise = (async () => {
+    try {
+      const [status, data] = await Promise.all([api('/api/esi/status'), api('/api/esi/snapshots')]);
+      state.esi.status = status;
+      state.esi.snapshots = new Map((data.snapshots ?? []).map((snapshot) => [snapshot.characterId, snapshot]));
+      state.esi.error = null;
+      state.esi.loaded = true;
+      applyEsiSnapshotsToState(applyIds);
+    } catch (err) {
+      state.esi.error = err.message;
+      state.esi.loaded = true; // 失败后不自动重试，等用户点重试
+    } finally {
+      state.esi.loading = false;
+      esiOverviewPromise = null;
+      renderEsiPanelSection();
+    }
+  })();
+  return esiOverviewPromise;
+}
+
+function ensureEsiOverview() {
+  if (state.esi.loaded || state.esi.loading || esiOverviewPromise) return;
+  queueMicrotask(() => void loadEsiOverview());
+}
+
+/** 删除一个非 ESI 关联的全局手动角色，并从所有方案和行星规划中移除。 */
+function deleteGlobalCharacter(characterId) {
+  const char = state.characters.find((c) => c.id === characterId);
+  if (!char || char.esiId) return;
+  if (!window.confirm(`确定删除全局角色“${char.name}”吗？它会从所有配置方案和行星规划中移除，且无法恢复。`)) return;
+  state.characters = state.characters.filter((c) => c.id !== characterId);
+  state.planCharacters = (state.planCharacters ?? []).filter((link) => link.characterId !== characterId);
+  if (state.draftCharacters) {
+    state.draftCharacters = state.draftCharacters.filter((c) => c.id !== characterId);
+    if (!state.draftCharacters.length) state.draftCharacters = null;
+  }
+  state.plans = {
+    ...state.plans,
+    plans: state.plans.plans.map((plan) => ({
+      ...plan,
+      data: { ...plan.data, planCharacters: (plan.data?.planCharacters ?? []).filter((link) => link?.characterId !== characterId) },
+    })),
+  };
+  const selectedIds = (state.planetaryPlan.selectedIds ?? []).filter((id) => id !== characterId);
+  const collapsedIds = (state.planetaryPlan.collapsedIds ?? []).filter((id) => id !== characterId);
+  const characters = { ...state.planetaryPlan.characters };
+  delete characters[characterId];
+  state.planetaryPlan = { ...state.planetaryPlan, selectedIds, collapsedIds, characters };
+  try {
+    localStorage.setItem(CHARACTERS_KEY, JSON.stringify(state.characters));
+  } catch {
+    /* 存不下就算了 */
+  }
+  storePlans();
+  savePlanetaryPlan();
+  saveSettings();
+  toast(`已删除全局角色“${char.name}”`);
+  renderEsiPanelSection();
+  if (state.tab === 'schedule' || state.tab === 'planetary') renderPane();
+}
+
+function renderEsiPanelSection() {
+  const el = $('esi-panel');
+  if (!el) return;
+  el.hidden = !state.esi.open;
+  if (!state.esi.open) {
+    el.replaceChildren();
+    return;
+  }
+  // 重绘面板时保留遮罩层和对话框自身的滚动位置，避免点击展开明细后跳回顶部
+  const oldDialog = el.querySelector('.esi-dialog');
+  const oldDialogScroll = oldDialog?.scrollTop ?? 0;
+  const oldOverlayScroll = el.scrollTop;
+  renderEsi(el, {
+    result: state.result,
+    state,
+    actions: {
+      close: closeEsiPanel,
+      reloadEsi: () => void loadEsiOverview(),
+      startEsiLogin: () => { window.location.href = '/api/esi/login'; },
+      syncEsi: (ids) => void syncEsi(ids),
+      setInventoryOnlyMissing: (value) => {
+        state.inventoryOnlyMissing = !!value;
+        renderEsiPanelSection();
+      },
+      setLinkedOpen: (open) => {
+        state.esi.linkedOpen = !!open;
+      },
+      setManualOpen: (open) => {
+        state.esi.manualOpen = !!open;
+      },
+      setInventoryGroupOpen: (key, open) => {
+        state.esi.groupOpen = { ...state.esi.groupOpen, [key]: !!open };
+      },
+      deleteGlobalCharacter,
+      toggleOwnedDetail: (typeId) => {
+        state.esi.ownedDetailId = state.esi.ownedDetailId === typeId ? null : typeId;
+        renderEsiPanelSection();
+      },
+    },
+  });
+  const newDialog = el.querySelector('.esi-dialog');
+  if (newDialog) newDialog.scrollTop = oldDialogScroll;
+  el.scrollTop = oldOverlayScroll;
+}
+
+function openEsiPanel() {
+  state.esi.open = true;
+  renderEsiPanelSection();
+  ensureEsiOverview();
+}
+
+function closeEsiPanel() {
+  if (!state.esi.open) return;
+  state.esi.open = false;
+  renderEsiPanelSection();
+}
+
+async function syncEsi(characterIds = null) {
+  if (state.esi.syncing) return;
+  state.esi.syncing = true;
+  renderEsiPanelSection();
+  try {
+    const data = await api('/api/esi/sync', { method: 'POST', body: { characterIds: characterIds ?? undefined } });
+    const failed = (data.results ?? []).flatMap((r) => (r.ok ? [] : [r.error ?? `角色 ${r.characterId} 同步失败`]));
+    const sectionErrors = (data.results ?? []).flatMap((r) => Object.values(r.sections ?? {}).filter((s) => !s.ok).map((s) => s.error));
+    state.esi.status = data.status;
+    await loadEsiOverview({ applyIds: Array.isArray(characterIds) ? characterIds : null });
+    toast(failed.length || sectionErrors.length ? `同步完成，但有失败：${[...failed, ...sectionErrors][0]}` : '手动同步完成', { error: !!(failed.length || sectionErrors.length) });
+  } catch (err) {
+    toast(`手动同步失败：${err.message}`, { error: true });
+  } finally {
+    state.esi.syncing = false;
+    renderEsiPanelSection();
+  }
+}
+
+const scheduledPlanetSystems = new Set();
+/** 行星规划里有星系但还没取行星列表时，按星系补取（服务端先查缓存）。 */
+function ensurePlanetSystemsForPlan() {
+  for (const record of Object.values(state.planetaryPlan.characters ?? {})) {
+    for (const slot of record.slots ?? []) {
+      const system = slot.system;
+      if (!system || state.planetsBySystem.has(system.id) || scheduledPlanetSystems.has(system.id)) continue;
+      scheduledPlanetSystems.add(system.id);
+      queueMicrotask(() => {
+        scheduledPlanetSystems.delete(system.id);
+        void loadSystemPlanets(system);
+      });
+    }
+  }
 }
 
 function renderPane() {
@@ -630,22 +1182,38 @@ function renderPane() {
   } else if (state.tab === 'raw') renderRaw($('pane-raw'), result);
   else if (state.tab === 'intermediates') renderIntermediates($('pane-intermediates'), result);
   else if (state.tab === 'planetary') {
+    ensurePlanetarySelection();
+    ensurePlanetaryCatalog();
+    ensurePlanetSystemsForPlan();
     renderPlanetary($('pane-planetary'), result, state, {
-      setPlanetaryDays: (days) => {
-        state.planetaryDays = Math.max(1, Math.min(365, Math.round(Number(days)) || 1));
-        state.planetaryPlanets = null; // 点天数按钮回到按天数排产
-        renderPane();
-      },
-      setPlanetaryPlanets: (planets) => {
-        const n = Math.floor(Number(planets));
-        state.planetaryPlanets = planets == null || !Number.isFinite(n) || n <= 0 ? null : Math.min(9999, n);
-        renderPane();
-      },
       setPlanetaryP1Planets: (planets) => {
         const n = Math.floor(Number(planets));
         state.planetaryP1Planets = planets == null || !Number.isFinite(n) || n <= 0 ? null : Math.min(9999, n);
         renderPane(); // 只影响一级产物表的展示，不用重算
       },
+      searchSystems: (query) => api(`/api/systems?q=${encodeURIComponent(query)}`),
+      addGlobalCharacter: addPlanetaryGlobalCharacter,
+      removeCharacter: removePlanetaryCharacter,
+      setLevel: (charId, level) => {
+        updatePlanetaryRecord(charId, (record) => {
+          record.level = Math.max(0, Math.min(5, Math.round(Number(level) || 0)));
+        });
+        renderPane();
+      },
+      toggleCollapsed: (charId) => {
+        state.planetaryPlan = setCharacterCollapsed(state.planetaryPlan, charId, !isCharacterCollapsed(state.planetaryPlan, charId));
+        savePlanetaryPlan();
+        renderPane();
+        // 整页重绘后按钮换成了新元素：把焦点放回这个角色的折叠按钮，键盘可以直接再按一次
+        const foldButton = [...document.querySelectorAll('#pane-planetary .planetary-fold')].find((button) => button.dataset.charId === charId);
+        foldButton?.focus({ preventScroll: true });
+      },
+      setSlotSystem: setPlanetarySlotSystem,
+      applySystemToEmptySlots,
+      retryPlanets: (system) => void loadSystemPlanets(system, { force: true }),
+      setSlotPlanet: setPlanetarySlotPlanet,
+      setSlotTier: setPlanetarySlotTier,
+      setSlotProduct: setPlanetarySlotProduct,
     });
   } else if (state.tab === 'refine') {
     renderRefine($('pane-refine'), result, state, {
@@ -678,9 +1246,11 @@ function renderPane() {
     renderSchedule($('pane-schedule'), {
       result,
       schedule: state.schedule,
-      characters: state.draftCharacters ?? state.characters,
+      characters: state.draftCharacters ?? selectedCharacters(),
+      availableCharacters: availableGlobalCharacters(),
       draftDirty: !!state.draftCharacters,
       setCharacters: editCharacters,
+      addExistingCharacter,
       applyCharacters: commitCharacters,
       discardCharacters: discardCharacterChanges,
       setSplitJobs: (value) => {
@@ -722,6 +1292,7 @@ function planActions() {
   return {
     add: (id) => void addProduct(id),
     setQty: setProductQty,
+    scaleQty: scaleProductQty,
     remove: removeProduct,
     show: showProduct,
     clear: clearProducts,
@@ -845,7 +1416,21 @@ function applyStateData(data) {
   state.hubId = normalized.hubId;
   state.system = normalized.system;
   state.decisions = normalized.decisions;
-  state.characters = normalized.characters;
+  // 旧方案内嵌的角色定义合并进全局名单；方案只保留选中的全局角色和负责阶段
+  if (normalized.legacyCharacters?.length) {
+    const global = [...state.characters];
+    for (const legacy of normalized.legacyCharacters) {
+      if (!global.some((char) => char.id === legacy.id)) global.push(normalizeCharacter(legacy));
+    }
+    state.characters = global;
+    try {
+      localStorage.setItem(CHARACTERS_KEY, JSON.stringify(state.characters));
+    } catch {
+      /* 存不下就算了 */
+    }
+  }
+  const globalIds = new Set(state.characters.map((char) => char.id));
+  state.planCharacters = normalized.planCharacters.filter((link) => globalIds.has(link.characterId));
   state.draftCharacters = null;
   state.currentProductId = state.products.some((p) => p.id === normalized.currentProductId) ? normalized.currentProductId : state.products[0].id;
   state.expanded = defaultExpanded();
@@ -1139,6 +1724,26 @@ function setProductQty(id, qty) {
   saveSettings();
   writeHash();
   recalc();
+}
+
+/** 批量按比例调整生产清单里的数量：每种成品的数量都乘以同一个倍数（四舍五入，最少 1）。 */
+function scaleProductQty(factor) {
+  const ratio = Number(factor);
+  if (!Number.isFinite(ratio) || ratio <= 0) {
+    toast('批量调整的倍数需要大于 0', { error: true });
+    return;
+  }
+  if (!state.products.length) return;
+  const before = state.products.map((p) => p.qty);
+  for (const product of state.products) product.qty = scaleQuantity(product.qty, ratio);
+  if (state.products.every((p, index) => p.qty === before[index])) {
+    toast('数量没有变化');
+    return;
+  }
+  saveSettings();
+  writeHash();
+  recalc();
+  toast(`生产清单 ${state.products.length} 个成品的数量已调整为原来的 ${fmtQty(ratio)} 倍`);
 }
 
 /** 拖拽调整生产清单顺序：把 id 移到 targetId 前面（before）或后面（after）。 */
@@ -1454,15 +2059,20 @@ async function boot() {
     showStatus(`无法连接本地服务：${err.message}`, true);
     return;
   }
+  loadPlanetaryPlanLocal();
   // 优先从服务器恢复工作区；服务器为空的第一次启动则沿用浏览器本地数据，并在稍后迁移上去
   const hadServerData = await loadServerWorkspace();
+  // 全局角色名单不跟随方案切换
+  loadCharacters();
+  // 先把服务端已关联的全部 ESI 角色补进全局名单，再恢复方案，避免方案里选中的 ESI 角色被过滤
+  await mergeEsiLinkedIdentities();
   // 优先恢复方案库里的活动方案；没有方案时沿用旧的单一自动保存状态
   state.plans = loadPlanStore();
   const savedPlan = activePlan(state.plans);
   if (savedPlan) applyStateData(savedPlan.data);
   else {
     loadSettings();
-    loadCharacters();
+    state.planCharacters = state.characters.filter((char) => !char.esiId).map((char) => ({ characterId: char.id, stages: [...char.stages] }));
   }
   // 地址栏里的 #p=成品x数量&tab=标签页&mode=模式：没有活动方案时（未保存的方案 / 首次打开）沿用地址栏的清单与模式；
   // 有已保存的活动方案时以方案为准，不用旧链接里的 #p / mode 覆盖，避免把旧清单随任何一次保存写进方案并覆盖其他设备
@@ -1554,8 +2164,13 @@ async function boot() {
   $('refresh').addEventListener('click', () => void refreshPrices());
   $('hot-btn').addEventListener('click', () => (state.hot.open ? closeHotPanel() : openHotPanel()));
   $('hot-panel').addEventListener('click', () => closeHotPanel());
+  $('esi-btn').addEventListener('click', () => (state.esi.open ? closeEsiPanel() : openEsiPanel()));
+  $('esi-panel').addEventListener('click', (event) => {
+    if (event.target === event.currentTarget) closeEsiPanel();
+  });
   document.addEventListener('keydown', (event) => {
     if (event.key === 'Escape' && state.hot.open) closeHotPanel();
+    if (event.key === 'Escape' && state.esi.open) closeEsiPanel();
   });
   $('check-sde').addEventListener('click', () => void updateSde());
   void loadLowIndex();
@@ -1584,6 +2199,17 @@ async function boot() {
   search.addEventListener('blur', () => setTimeout(() => void ($('search-results').hidden = true), 150));
 
   if (TAB_NAMES.includes(initial.tab)) showTab(initial.tab);
+  const hashParams = new URLSearchParams(location.hash.slice(1));
+  const esiCallback = hashParams.get('esi');
+  if (esiCallback) {
+    const message = hashParams.get('message');
+    await loadEsiOverview();
+    if (esiCallback === 'linked') toast('角色已关联，点“手动同步”后才会拉取技能、资产和行星数据');
+    else toast(`授权失败：${message || '请重试'}`, { error: true });
+    for (const key of ['esi', 'character', 'message']) hashParams.delete(key);
+    history.replaceState(null, '', `${location.pathname}${location.search}${hashParams.toString() ? `#${hashParams}` : ''}`);
+    openEsiPanel();
+  }
   state.expanded = new Set(['r', ...'0123456789'.split('')]); // 默认展开到第二层
   // 关闭 / 刷新页面时把还没发出去的改动尽快送出去
   window.addEventListener('pagehide', () => {

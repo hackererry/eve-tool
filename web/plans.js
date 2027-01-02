@@ -2,14 +2,13 @@
  * 方案（生产清单 + 枢纽 + 星系 + 设置 + 角色 + 逐行选择）的本地保存、校验与导入导出。
  * 不依赖 DOM，可在 Node 里直接测试；存储读写全部用 try/catch 包住，存储不可用时降级为仅本次会话有效。
  */
-import { defaultCharacter, defaultSettings, mergeSettings, normalizeCharacter } from './rules.js';
+import { TASK_STAGE_KEYS, defaultCharacter, defaultSettings, mergeSettings, normalizeCharacter } from './rules.js';
 
 export const PLANS_KEY = 'eve-indy.plans.v1';
 export const PLAN_EXPORT_FORMAT = 'eve-indy-plan';
 export const PLAN_VERSION = 1;
 
 const MAX_PRODUCTS = 50;
-const MAX_CHARACTERS = 12;
 const MAX_NAME_LENGTH = 60;
 const UNNAMED = '未命名方案';
 
@@ -91,14 +90,14 @@ export function normalizePlanData(data, meta) {
   const hubs = Array.isArray(meta?.hubs) ? meta.hubs : [];
   const products = normalizeProducts(source.products);
   const hubId = hubs.some((hub) => hub.id === source.hubId) ? source.hubId : (hubs[0]?.id ?? 'jita');
-  let characters = Array.isArray(source.characters) ? source.characters.slice(0, MAX_CHARACTERS).filter(isObject) : [];
-  characters = characters.map((char) => {
+  // 旧版方案里内嵌了完整角色定义；读出来交给页面合并进全局角色名单，方案只保留选中的角色 id 和负责阶段
+  const legacyCharacters = (Array.isArray(source.characters) ? source.characters.filter(isObject) : []).map((char) => {
     const normalized = normalizeCharacter(char);
     if (!normalized.id) normalized.id = defaultCharacter(normalized.name || '角色').id;
     if (!normalized.name) normalized.name = '角色';
     return normalized;
   });
-  if (!characters.length) characters = [normalizeCharacter(defaultCharacter('角色 1'))];
+  const planCharacters = normalizePlanCharacters(source.planCharacters, legacyCharacters);
   const settings = isObject(source.settings) ? source.settings : {};
   const current = positiveInt(source.currentProductId);
   return {
@@ -106,10 +105,27 @@ export function normalizePlanData(data, meta) {
     hubId,
     system: normalizeSystem(source.system),
     settings: mergeSettings(defaultSettings(), settings),
-    characters,
+    planCharacters,
+    legacyCharacters,
     decisions: normalizeDecisions(source.decisions),
     currentProductId: products.some((p) => p.id === current) ? current : (products[0]?.id ?? null),
   };
+}
+
+/** 方案里选中的全局角色：只存角色 id 和该方案负责的阶段。 */
+export function normalizePlanCharacters(value, legacyCharacters = []) {
+  const source = Array.isArray(value) ? value : legacyCharacters.map((char) => ({ characterId: char.id, stages: char.stages }));
+  const seen = new Set();
+  const out = [];
+  for (const entry of source) {
+    if (!isObject(entry)) continue;
+    const characterId = typeof entry.characterId === 'string' ? entry.characterId : '';
+    if (!characterId || seen.has(characterId)) continue;
+    seen.add(characterId);
+    const stages = Array.isArray(entry.stages) ? TASK_STAGE_KEYS.filter((key) => entry.stages.includes(key)) : [...TASK_STAGE_KEYS];
+    out.push({ characterId, stages });
+  }
+  return out;
 }
 
 /** 从运行时页面状态取一份方案快照（深拷贝，不共享引用）。 */
@@ -119,7 +135,7 @@ export function snapshotState(state) {
     hubId: state.hubId,
     system: state.system ?? null,
     settings: state.settings,
-    characters: state.characters ?? [],
+    planCharacters: state.planCharacters ?? [],
     decisions: state.decisions ?? {},
     currentProductId: state.currentProductId ?? null,
   });

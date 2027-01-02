@@ -197,7 +197,15 @@ function startPlanDrag(event, sourceId, actions) {
   window.addEventListener('pointercancel', onCancel);
 }
 
-/** 左侧的生产清单：每个成品一行，可以拖拽调整顺序、改数量、移除，点名称在工艺树里查看它。 */
+/** 生产清单「批量调整数量」的快捷倍数：÷2 与 ×2、×5、×10 互为逆操作，点错了可以调回来。 */
+const PLAN_SCALE_PRESETS = [
+  { label: '÷2', factor: 0.5 },
+  { label: '×2', factor: 2 },
+  { label: '×5', factor: 5 },
+  { label: '×10', factor: 10 },
+];
+
+/** 左侧的生产清单：每个成品一行，可以拖拽调整顺序、改数量、移除，点名称在工艺树里查看它；全部数量可以按倍数批量调整。 */
 export function renderPlan(state, actions) {
   const box = document.getElementById('plan');
   const rows = state.products.map((p) => {
@@ -249,6 +257,46 @@ export function renderPlan(state, actions) {
   const names = state.result?.products ?? [];
   const totalVolume = state.products.reduce((sum, p) => sum + (Number(state.nodes[p.id]?.vol) || 0) * p.qty, 0);
   const collapsed = !!state.collapsed?.plan;
+  // 批量按比例调整数量：快捷倍数点一下即生效；自定义倍数输入后按回车或点「应用」。折叠时不显示（折叠后不改数量）
+  const scaleInput = h('input', {
+    type: 'number',
+    min: '0.01',
+    max: '1000',
+    step: 'any',
+    id: 'plan-scale-input',
+    'aria-label': '批量调整的倍数',
+    title: '清单里每种成品的数量都乘以这个倍数（四舍五入，最少 1），按回车或点「应用」生效',
+  });
+  const applyScale = () => {
+    const raw = scaleInput.value.trim();
+    if (raw === '') return;
+    const value = Number(raw);
+    // 不是大于 0 的数：清空输入框，交给 app.js 提示错误（不会改动任何数量）
+    if (!(Number.isFinite(value) && value > 0)) scaleInput.value = '';
+    actions.scaleQty?.(value);
+  };
+  scaleInput.addEventListener('keydown', (event) => {
+    if (event.key === 'Enter') {
+      event.preventDefault();
+      applyScale();
+    }
+  });
+  const scaleTools =
+    collapsed || !state.products.length
+      ? null
+      : h(
+          'div',
+          { class: 'plan-scale', role: 'group', 'aria-label': '批量调整生产数量' },
+          h('label', { class: 'plan-scale-field' }, '数量 ×', scaleInput, '倍'),
+          h('button', { type: 'button', class: 'btn btn-sm', onmousedown: (event) => event.preventDefault(), onclick: applyScale }, '应用'),
+          h(
+            'span',
+            { class: 'plan-scale-presets' },
+            ...PLAN_SCALE_PRESETS.map(({ label, factor }) =>
+              h('button', { type: 'button', class: 'pill', title: `清单里全部成品的数量变为 ${factor} 倍（四舍五入，最少 1）`, onclick: () => actions.scaleQty?.(factor) }, label),
+            ),
+          ),
+        );
   const bodyNodes = collapsed
     ? [h('p', { class: 'hint plan-empty' }, `已折叠 ${state.products.length} 个成品（仍参与计算，点“展开”修改数量或移除）。`)]
     : [
@@ -283,6 +331,7 @@ export function renderPlan(state, actions) {
           ),
         ),
       ),
+      scaleTools,
       ...bodyNodes,
     ].filter((node) => node != null),
   );

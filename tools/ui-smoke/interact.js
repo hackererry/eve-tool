@@ -56,7 +56,7 @@
     await sleep(500);
     $('search').dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
     await sleep(600);
-    const qtyInput = document.querySelector('#plan input[type="number"]');
+    const qtyInput = document.querySelector('#plan .plan-row input[type="number"]');
     qtyInput.focus();
     // 连续输入过程中只改输入框，不重算、不重建、不丢焦点
     for (const typed of ['10', '100', '1000']) {
@@ -66,16 +66,16 @@
     await sleep(400);
     check(
       '连续输入数量时不触发重算且不丢焦点',
-      document.activeElement === qtyInput && document.querySelector('#plan input[type="number"]') === qtyInput && qtyInput.value === '1000' && !/x1000/.test(location.hash),
+      document.activeElement === qtyInput && document.querySelector('#plan .plan-row input[type="number"]') === qtyInput && qtyInput.value === '1000' && !/x1000/.test(location.hash),
       `${location.hash} / focused=${document.activeElement === qtyInput} / value=${qtyInput.value}`,
     );
     // 非法值回车恢复原数量
     qtyInput.value = '0';
     qtyInput.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
     await sleep(150);
-    check('非法数量按回车恢复原值', document.querySelector('#plan input[type="number"]')?.value === '1' && !/x1000/.test(location.hash), document.querySelector('#plan input[type="number"]')?.value);
+    check('非法数量按回车恢复原值', document.querySelector('#plan .plan-row input[type="number"]')?.value === '1' && !/x1000/.test(location.hash), document.querySelector('#plan .plan-row input[type="number"]')?.value);
     // 按回车才提交并重算
-    const qtyAgain = document.querySelector('#plan input[type="number"]');
+    const qtyAgain = document.querySelector('#plan .plan-row input[type="number"]');
     qtyAgain.value = '1000';
     qtyAgain.dispatchEvent(new Event('input', { bubbles: true }));
     qtyAgain.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
@@ -83,6 +83,64 @@
     const rootQty = () => text(document.querySelector('#pane-tree tr.is-root td:nth-child(2)'));
     check('按回车提交后工艺树的成品数量跟着变', rootQty() === '1,000' && /x1000/.test(location.hash), `${rootQty()} / ${location.hash}`);
     check('修改数量后各成品的明细跟着变', document.querySelector('#summary .tile-wide')?.textContent.includes('1,000'), text(document.querySelector('#summary .tile-wide'))?.slice(0, 80));
+
+    // 2b) 批量按比例调整生产数量：快捷倍数点一下生效，也可以输入任意倍数（回车或点「应用」）
+    {
+      const planScale = () => document.querySelector('#plan .plan-scale');
+      const scaleInput = () => $('plan-scale-input');
+      const scaleButton = (label) => [...planScale().querySelectorAll('button')].find((b) => b.textContent === label);
+      const qtys = () => [...document.querySelectorAll('#plan .plan-row input[type="number"]')].map((input) => Number(input.value));
+      const toastText = () => text($('toast'));
+      check(
+        '生产清单有批量调整区域：倍数输入、应用按钮与 ÷2 / ×2 / ×5 / ×10 快捷按钮',
+        !!planScale() && !!scaleInput() && [...planScale().querySelectorAll('button')].map((b) => b.textContent).join(',') === '应用,÷2,×2,×5,×10' && qtys().join(',') === '1000,1',
+        `${text(planScale())} / 数量 ${qtys().join(',')}`,
+      );
+      scaleButton('×2').click();
+      await sleep(500);
+      check(
+        '点 ×2 后全部成品数量翻倍，地址栏同步，并提示调整了哪些',
+        qtys().join(',') === '2000,2' && /2456x2000/.test(location.hash) && /2454x2/.test(location.hash) && /2 个成品的数量已调整为原来的 2 倍/.test(toastText()),
+        `${qtys().join(',')} / ${location.hash} / ${toastText()}`,
+      );
+      scaleButton('÷2').click();
+      await sleep(500);
+      check('点 ÷2 调回原数量（1 × 0.5 四舍五入且最少保留 1）', qtys().join(',') === '1000,1' && /2456x1000/.test(location.hash) && /2454x1\b/.test(location.hash.replace('%2C', ',')), `${qtys().join(',')} / ${location.hash}`);
+      scaleInput().value = '1.5';
+      scaleButton('应用').click();
+      await sleep(500);
+      check('输入 1.5 倍点「应用」：1000→1500，1→2（四舍五入）', qtys().join(',') === '1500,2' && /2 个成品的数量已调整为原来的 1\.5 倍/.test(toastText()), `${qtys().join(',')} / ${toastText()}`);
+      scaleInput().value = '0.1';
+      scaleInput().dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+      await sleep(500);
+      check('输入 0.1 倍按回车生效：1500→150，2→1', qtys().join(',') === '150,1', qtys().join(','));
+      scaleInput().value = '0.001';
+      scaleInput().dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+      await sleep(500);
+      check('输入 0.001 倍：每种最少保留 1', qtys().join(',') === '1,1', qtys().join(','));
+      scaleInput().value = '0';
+      scaleInput().dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+      await sleep(300);
+      check('输入 0 倍不生效并提示错误，数量保持不变', qtys().join(',') === '1,1' && $('toast').classList.contains('is-error') && /倍数需要大于 0/.test(toastText()), `${qtys().join(',')} / ${toastText()}`);
+      // 折叠时批量调整区域隐藏（折叠状态不改数量）
+      document.querySelector('#plan .plan-head-actions button:last-child').click();
+      await sleep(200);
+      check('折叠生产清单时批量调整区域隐藏', document.querySelectorAll('#plan .plan-row').length === 0 && !planScale() && !!document.querySelector('#plan .plan-empty'), text($('plan'))?.slice(0, 80));
+      document.querySelector('#plan .plan-head-actions button:last-child').click();
+      await sleep(200);
+      check('展开后批量调整区域回来，数量未变', !!planScale() && qtys().join(',') === '1,1', qtys().join(','));
+      // 恢复到后面步骤需要的数量：地精灵 II 1000，地精灵 I 1
+      scaleInput().value = '1000';
+      scaleInput().dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+      await sleep(500);
+      const firstRowInput = document.querySelector('#plan .plan-row input[type="number"]');
+      const secondRowInput = document.querySelectorAll('#plan .plan-row input[type="number"]')[1];
+      secondRowInput.value = '1';
+      secondRowInput.dispatchEvent(new Event('input', { bubbles: true }));
+      secondRowInput.closest('.plan-row').querySelector('.plan-apply').click();
+      await sleep(500);
+      check('批量调整后的结果可以再单独改回（1000 与 1）', qtys().join(',') === '1000,1' && /2456x1000/.test(location.hash), `${qtys().join(',')} / ${location.hash} / 第一行 ${firstRowInput.value}`);
+    }
 
     // 3) 标签页切换
     const tabIds = { 工艺树: 'tree', 原材料汇总: 'raw', 中间产物: 'intermediates', 行星产物: 'planetary', 提炼方案: 'refine', 成本构成: 'cost', 任务安排: 'schedule' };
@@ -95,25 +153,28 @@
     // 全流程自制的地精灵 II 有反应产物和组件两类中间产物
     const intermediateGroups = [...document.querySelectorAll('#pane-intermediates .group h3')].map((h) => text(h));
     check(
-      '中间产物清单分一级反应、二级反应和制造三组，并列出蓝图参数、成本和下游用途',
-      intermediateGroups.some((name) => /^一级反应产物/.test(name)) && intermediateGroups.some((name) => /^二级反应产物/.test(name)) && intermediateGroups.some((name) => /^制造的中间产物/.test(name)) && ['蓝图参数', '单位成本', '下游用途'].every((label) => [...document.querySelectorAll('#pane-intermediates thead th')].some((th) => text(th) === label)),
+      '中间产物清单分一级反应、二级反应，制造类再分组件、燃料块和 T1设备，并列出蓝图参数、成本和下游用途',
+      intermediateGroups.some((name) => /^一级反应产物/.test(name)) &&
+        intermediateGroups.some((name) => /^二级反应产物/.test(name)) &&
+        intermediateGroups.some((name) => /^组件/.test(name)) &&
+        intermediateGroups.some((name) => /^燃料块/.test(name)) &&
+        intermediateGroups.some((name) => /^T1设备/.test(name)) &&
+        ['蓝图参数', '单位成本', '下游用途'].every((label) => [...document.querySelectorAll('#pane-intermediates thead th')].some((th) => text(th) === label)),
       intermediateGroups.map((name) => name.slice(0, 30)).join(' | '),
     );
     const planetText = text($('pane-planetary'));
     check(
-      '行星产物页列出直接行星材料、层级需求、P0 资源、产线排布与设施配比',
+      '行星产物页列出直接行星材料、层级需求、P0 资源与角色行星规划，不再显示产线排布和设施配比',
       /成品直接使用的行星材料/.test(planetText) &&
         /自产行星产物（按层级）/.test(planetText) &&
         /所需行星原料（P0）/.test(planetText) &&
         /可生产的星球类型/.test(planetText) &&
         /(温和行星|贫瘠行星|冰体行星|海洋行星|气体行星|风暴行星|熔岩行星|等离子行星)/.test(planetText) &&
-        /产线排布/.test(planetText) &&
-        /基础工业设施/.test(planetText) &&
-        /高级工业设施/.test(planetText) &&
-        /上下游设施配比/.test(planetText) &&
-        /每 1 座设施需要搭配的上游设施/.test(planetText) &&
-        ['1 天', '3 天', '7 天', '30 天'].every((label) => [...document.querySelectorAll('#pane-planetary button')].some((b) => text(b) === label)),
-      planetText.slice(0, 160),
+        /角色行星规划/.test(planetText) &&
+        !/产线排布/.test(planetText) &&
+        !/上下游设施配比/.test(planetText) &&
+        !['1 天', '3 天', '7 天', '30 天'].some((label) => [...document.querySelectorAll('#pane-planetary button')].some((b) => text(b) === label)),
+      planetText.slice(-160),
     );
     // 一级产物表：按占一级产物需求总量的比例分配星球数，总数可配置（未填时只显示占比）
     const p1Group = () => [...document.querySelectorAll('#pane-planetary .group')].find((g) => /^一级行星产物/.test(text(g.querySelector('h3')) ?? ''));
@@ -137,6 +198,8 @@
       '二～四级产物表没有「所需星球数」这一列',
       [...document.querySelectorAll('#pane-planetary .group')].filter((g) => g !== p1Group()).every((g) => ![...g.querySelectorAll('thead th')].some((th) => text(th) === '所需星球数')),
     );
+    // 输入框改变后只会重绘当前页签（renderPane），所以先切到行星产物页再操作，测完切回原来的页签
+    await clickTab('行星产物');
     p1TotalInput().value = '10';
     p1TotalInput().dispatchEvent(new Event('change', { bubbles: true }));
     await sleep(200);
@@ -149,6 +212,86 @@
     p1TotalInput().dispatchEvent(new Event('change', { bubbles: true }));
     await sleep(200);
     check('清空一级产物星球总数后回到「—」', p1Column('所需星球数').every((value) => value === '—') && p1TotalInput().value === '');
+    // 角色行星规划：选星系后按等级显示槽位，选星球后按类型筛选 P1，P2–P4 自由选择
+    const planCard = () => document.querySelector('#pane-planetary .planetary-card');
+    check('行星规划区有角色卡片和星系搜索框', !!planCard()?.querySelector('.planetary-system-input') && /角色名单全局共用/.test(text($('pane-planetary'))), text(planCard()?.querySelector('.char-name')));
+    const sysInput = planCard().querySelector('.planetary-system-input');
+    sysInput.value = 'jita';
+    sysInput.dispatchEvent(new Event('input', { bubbles: true }));
+    await sleep(400);
+    const systemOption = document.querySelector('#pane-planetary .planetary-system-option');
+    check('输入星系名可以搜到并选择星系', !!systemOption, text(systemOption));
+    systemOption.click();
+    await sleep(400);
+    check('选星系后自动列出槽位和行星下拉框', planCard().querySelectorAll('.planetary-slot').length === 1 && planCard().querySelector('.planetary-planet-select')?.options.length === 3, planCard().querySelectorAll('.planetary-slot').length);
+    const levelSelect = planCard().querySelector('.planetary-level');
+    levelSelect.value = '1';
+    levelSelect.dispatchEvent(new Event('change', { bubbles: true }));
+    await sleep(200);
+    check('行星统筹管理学 1 级显示 2 个星球槽位', planCard().querySelectorAll('.planetary-slot').length === 2, planCard().querySelectorAll('.planetary-slot').length);
+    let planetSelect = planCard().querySelectorAll('.planetary-planet-select')[0];
+    planetSelect.value = '40000101';
+    planetSelect.dispatchEvent(new Event('change', { bubbles: true }));
+    await sleep(200);
+    const firstSlot = planCard().querySelectorAll('.planetary-slot')[0];
+    check('温和行星的 P1 下拉框列出可产的 P1', /P1/.test(text(firstSlot.querySelector('.planetary-tier-select'))) && firstSlot.querySelector('.planetary-product-select')?.options.length > 1, firstSlot.querySelector('.planetary-product-select')?.options.length);
+    const productSelect = firstSlot.querySelector('.planetary-product-select');
+    productSelect.value = productSelect.options[1].value;
+    productSelect.dispatchEvent(new Event('change', { bubbles: true }));
+    await sleep(200);
+    check('选定星球和 P1 后显示已选择', /已选择：/.test(text(planCard().querySelectorAll('.planetary-slot')[0].querySelector('.planetary-slot-note'))), text(planCard().querySelectorAll('.planetary-slot')[0].querySelector('.planetary-slot-note')));
+    planetSelect = planCard().querySelectorAll('.planetary-planet-select')[1];
+    planetSelect.value = '40000102';
+    planetSelect.dispatchEvent(new Event('change', { bubbles: true }));
+    await sleep(200);
+    const lavaSlot = planCard().querySelectorAll('.planetary-slot')[1];
+    const lavaP1 = [...(lavaSlot.querySelector('.planetary-product-select')?.options ?? [])].map((o) => text(o));
+    check('熔岩行星的 P1 下拉框只列该类型可产的产物（不含温和行星的水）', lavaP1.length > 1 && lavaP1.some((name) => /等离子体团/.test(name)) && !lavaP1.some((name) => /^水/.test(name)), lavaP1.join(' | '));
+    const tierSelect = lavaSlot.querySelector('.planetary-tier-select');
+    tierSelect.value = 'pi4';
+    tierSelect.dispatchEvent(new Event('change', { bubbles: true }));
+    await sleep(200);
+    const p4Product = planCard().querySelectorAll('.planetary-slot')[1].querySelector('.planetary-product-select');
+    p4Product.value = p4Product.options[1].value;
+    p4Product.dispatchEvent(new Event('change', { bubbles: true }));
+    await sleep(200);
+    check('P4 可自由选择，在熔岩行星上给出类型提示', /四级产物通常只能建在/.test(text(planCard().querySelectorAll('.planetary-slot')[1])), text(planCard().querySelectorAll('.planetary-slot')[1]));
+    // 角色卡片可以折叠：只留标题行，标题行里显示已折叠的星球数；折叠状态记在行星规划里
+    const foldButton = () => planCard().querySelector('.planetary-fold');
+    const savedFold = () => JSON.parse(localStorage.getItem('eve-indy.planetary-plan.v1') ?? '{}').collapsedIds;
+    // 页面滚到卡片处再折叠（卡片下面垫一段空白，模拟后面还有别的角色卡片）：标题行的位置和页面滚动位置都不动
+    const spacer = document.createElement('div');
+    spacer.style.height = '1200px';
+    $('pane-planetary').after(spacer);
+    window.scrollTo(0, planCard().getBoundingClientRect().top + window.scrollY - 300);
+    await sleep(100);
+    const cardScroll = [window.scrollY, planCard().getBoundingClientRect().top];
+    const staysPut = () => Math.abs(window.scrollY - cardScroll[0]) <= 2 && Math.abs(planCard().getBoundingClientRect().top - cardScroll[1]) <= 2;
+    foldButton().click();
+    await sleep(250);
+    check(
+      '点“收起”折叠角色卡片：星球槽位隐藏，标题行显示已折叠的星球数，按钮变成“展开”，标题行和页面滚动位置不跳',
+      !!planCard().querySelector('.planetary-card-body')?.hidden && planCard().querySelectorAll('.planetary-slot').length === 2 && !planCard().querySelector('.planetary-slot-head').getClientRects().length &&
+        /已折叠 · 2 颗星球/.test(text(planCard().querySelector('.char-head'))) && text(foldButton()) === '展开' && foldButton().getAttribute('aria-expanded') === 'false' && staysPut(),
+      `${text(planCard().querySelector('.char-head'))} / 滚动 ${cardScroll.join('/')} → ${window.scrollY}/${planCard().getBoundingClientRect().top}`,
+    );
+    check(
+      '折叠后等级下拉框仍在标题行可以操作，焦点留在折叠按钮上，折叠状态记进行星规划',
+      !planCard().querySelector('.planetary-level').closest('[hidden]') && document.activeElement === foldButton() && savedFold()?.length === 1 && savedFold()[0] === planCard().querySelector('.planetary-fold').dataset.charId,
+      `${document.activeElement?.className} / ${JSON.stringify(savedFold())}`,
+    );
+    foldButton().click();
+    await sleep(250);
+    check(
+      '点“展开”恢复显示，标题行和页面滚动位置同样不跳，折叠状态清除',
+      planCard().querySelector('.planetary-card-body')?.hidden === false && planCard().querySelectorAll('.planetary-slot-head')[0].getClientRects().length > 0 && !/已折叠/.test(text(planCard().querySelector('.char-head'))) && text(foldButton()) === '收起' && savedFold()?.length === 0 && staysPut(),
+      `${text(planCard().querySelector('.char-head'))} / 滚动 ${cardScroll.join('/')} → ${window.scrollY}/${planCard().getBoundingClientRect().top}`,
+    );
+    spacer.remove();
+    window.scrollTo(0, 0);
+    const planetText2 = text($('pane-planetary'));
+    check('行星规划不显示产线排布、设施数或缺口表', !/产线排布|所需设施数|设施·小时|缺口/.test(planetText2), planetText2.slice(-100));
+    await clickTab('任务安排');
     const rawDedupeText = text($('pane-raw'));
     check(
       '原材料汇总列出发明材料，行星原料和行星产物改为指向行星产物页',
@@ -156,7 +299,7 @@
         /发明用的数据核心、解码器已按物料汇总列入/.test(rawDedupeText) &&
         ![...document.querySelectorAll('#pane-raw .group h3')].some((h) => /^行星原料/.test(text(h))) &&
         /行星原料（P0）.*不在此列出.*详见“行星产物”页/.test(rawDedupeText) &&
-        /行星产物（直接使用的行星材料、各级需求与产线排布）见“行星产物”页/.test(rawDedupeText) &&
+        /行星产物（直接使用的行星材料、各级需求与 P0 原料）见“行星产物”页/.test(rawDedupeText) &&
         !/发明材料与费用（T2 蓝图）/.test(rawDedupeText),
       rawDedupeText.slice(0, 160),
     );
@@ -164,7 +307,7 @@
     check(
       '成本构成不再显示行星成本表与产物发明表，改为提示在对应页',
       !/行星开发各级成本/.test(costDedupeText) &&
-        /行星产物、直接使用的行星材料、各级成本与产线排布见“行星产物”页/.test(costDedupeText) &&
+        /行星产物、直接使用的行星材料、各级成本与 P0 原料见“行星产物”页/.test(costDedupeText) &&
         !/发明材料与费用（T2 蓝图）/.test(costDedupeText) &&
         /发明用的数据核心、解码器已按物料汇总在“原材料汇总”页/.test(costDedupeText),
       costDedupeText.slice(0, 120),
@@ -372,6 +515,7 @@
     check('没有修改时确认按钮不可用', applyBtn()?.disabled === true && discardBtn()?.disabled === true, '');
 
     // 添加角色：卡片立即出现，但排程与本地保存都要等确认
+    const globalCharsBeforeAdd = localChars().length;
     ;[...document.querySelectorAll('#pane-schedule button')].find((b) => b.textContent.includes('添加角色')).click();
     await sleep(300);
     check(
@@ -380,7 +524,7 @@
         /未应用的修改/.test(text(document.querySelector('#pane-schedule .char-apply-bar'))) &&
         applyBtn()?.disabled === false &&
         makespan() === oneCharacter &&
-        localChars().length !== 2,
+        localChars().length === globalCharsBeforeAdd,
       `cards=2? ${document.querySelectorAll('#pane-schedule .char-card').length}, makespan=${makespan()}, saved=${localChars().length}`,
     );
     // 草稿未确认时切并行拆分也不会用上草稿里的第二个角色
@@ -396,7 +540,7 @@
       '点击“确认并生成任务安排”后保存角色并清掉草稿提示',
       !/未应用的修改/.test(text(document.querySelector('#pane-schedule .char-apply-bar'))) &&
         applyBtn()?.disabled === true &&
-        localChars().length === 2,
+        localChars().length === globalCharsBeforeAdd + 1,
       `saved=${localChars().length}, btnDisabled=${applyBtn()?.disabled}`,
     );
     // 走“放弃修改”：把第一个角色的“批量生产学”降到 0 级后放弃，卡片恢复原值
@@ -466,10 +610,10 @@
     // 删除第二个角色也要确认后才生效
     ;[...document.querySelectorAll('#pane-schedule .char-card')][1].querySelector('.char-actions button:last-child').click();
     await sleep(300);
-    check('删除角色先进入草稿', document.querySelectorAll('#pane-schedule .char-card').length === 1 && localChars().length === 2 && applyBtn()?.disabled === false, `cards=${document.querySelectorAll('#pane-schedule .char-card').length}, saved=${localChars().length}`);
+    check('删除角色先进入草稿', document.querySelectorAll('#pane-schedule .char-card').length === 1 && localChars().length === globalCharsBeforeAdd + 1 && applyBtn()?.disabled === false, `cards=${document.querySelectorAll('#pane-schedule .char-card').length}, saved=${localChars().length}`);
     applyBtn().click();
     await sleep(700);
-    check('确认后删除角色并保存', document.querySelectorAll('#pane-schedule .char-card').length === 1 && localChars().length === 1, `saved=${localChars().length}`);
+    check('确认后角色只移出方案，全局角色名单仍保留', document.querySelectorAll('#pane-schedule .char-card').length === 1 && localChars().length === globalCharsBeforeAdd + 1, `saved=${localChars().length}`);
 
     // 6d) 从生产清单移除成品
     document.querySelectorAll('#plan .plan-remove')[1].click();
@@ -514,7 +658,7 @@
     const planB = storeB?.plans?.find((p) => p.name === '方案 B');
     check('另存为第二个方案', storeB?.plans?.length === 2 && planB?.data.products[0]?.qty === 1000 && storeB.activeId === planB.id, storeB?.plans?.map((p) => `${p.name}:${p.data.products[0]?.qty}`).join(' | '));
 
-    const qtyInput2 = document.querySelector('#plan input[type="number"]');
+    const qtyInput2 = document.querySelector('#plan .plan-row input[type="number"]');
     qtyInput2.value = '5';
     qtyInput2.dispatchEvent(new Event('input', { bubbles: true }));
     qtyInput2.closest('.plan-row').querySelector('.plan-apply').click();
@@ -529,7 +673,7 @@
     $('plan-select').value = planA.id;
     $('plan-select').dispatchEvent(new Event('change', { bubbles: true }));
     await sleep(1000);
-    check('切换方案后恢复数量与设置', document.querySelector('#plan input[type="number"]')?.value === '1000' && /mode=auto/.test(location.hash) && $('plan-select').value === planA.id, `${document.querySelector('#plan input[type="number"]')?.value} / ${location.hash}`);
+    check('切换方案后恢复数量与设置', document.querySelector('#plan .plan-row input[type="number"]')?.value === '1000' && /mode=auto/.test(location.hash) && $('plan-select').value === planA.id, `${document.querySelector('#plan .plan-row input[type="number"]')?.value} / ${location.hash}`);
     check('切换方案后重算结果正常', /地精灵 II/.test($('search').value) && !!document.querySelector('#summary .tile-hero .tile-value'), $('search').value);
 
     // 重命名
@@ -570,7 +714,7 @@
     const storeC = readPlans();
     const imported = storeC?.plans?.find((p) => p.name === '导入方案');
     check('导入方案并切换到它', !!imported && storeC.activeId === imported.id && $('plan-select').selectedOptions[0]?.textContent === '导入方案', storeC?.plans?.map((p) => p.name).join(' | '));
-    check('导入的方案内容生效', document.querySelector('#plan input[type="number"]')?.value === '5', document.querySelector('#plan input[type="number"]')?.value);
+    check('导入的方案内容生效', document.querySelector('#plan .plan-row input[type="number"]')?.value === '5', document.querySelector('#plan .plan-row input[type="number"]')?.value);
 
     // 删除活动方案
     planButton('删除').click();
@@ -598,6 +742,25 @@
         [...document.querySelectorAll('#hot-panel .hot-head-actions button')].some((b) => b.textContent === '同步数据' && !b.disabled),
       text(document.querySelector('#hot-panel .hot-meta')),
     );
+    // 面板宽度跟着列表走：整张表不该出现横向滚动条。测试数据里的名称都不长，所以把「物品」列人为撑宽来验证面板会跟着变宽
+    {
+      const dialogWidth = () => Math.round(document.querySelector('#hot-panel .hot-dialog').getBoundingClientRect().width);
+      const wrap = () => document.querySelector('#hot-panel .hot-table-wrap');
+      const fits = () => wrap().scrollWidth <= wrap().clientWidth + 1;
+      const nameHeader = document.querySelector('#hot-panel thead th:nth-child(2)');
+      const before = dialogWidth();
+      check('列表不比面板宽时没有横向滚动条', fits(), `列表可视 ${wrap().clientWidth} / 实际 ${wrap().scrollWidth}`);
+      nameHeader.style.minWidth = '700px';
+      await sleep(150);
+      check(
+        '列表比面板宽时面板跟着变宽，仍然没有横向滚动条',
+        dialogWidth() > before + 200 && fits(),
+        `面板 ${before} → ${dialogWidth()}px，列表可视 ${wrap().clientWidth} / 实际 ${wrap().scrollWidth}`,
+      );
+      nameHeader.style.minWidth = '';
+      await sleep(150);
+      check('列表变窄后面板回到最窄 960px', dialogWidth() === before && fits(), `面板 ${dialogWidth()}px`);
+    }
 
     [...document.querySelectorAll('#hot-panel .hot-sort button')].find((b) => b.textContent === '总榜').click();
     await sleep(150);
@@ -666,7 +829,7 @@
     $('hot-btn').click();
     await sleep(200);
     check('再次打开面板直接使用已加载的数据', !$('hot-panel').hidden && hotRows().length === 4 && hotGroups().length === 3, `${hotRows().length} 行 / ${hotGroups().length} 组`);
-    check('重新打开后仍标出已在清单里的两个成品，上一次的提示已清空', addedIds().join() === '24542456' && notice() === '', `${addedIds().join()} / 提示：${notice()}`);
+    check('重新打开后仍标出已在清单里的两个成品，上一次的提示已清空', addedIds().join() === '2454,2456' && notice() === '', `${addedIds().join()} / 提示：${notice()}`);
     document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
     await sleep(150);
     check('按 Esc 关闭面板', $('hot-panel').hidden, '');
@@ -705,6 +868,128 @@
     );
   } catch (err) {
     log.push({ name: '清空生产清单操作抛出异常', ok: false, detail: `${err?.stack ?? err}`.slice(0, 400) });
+  }
+  // 行星规划从全局角色名单选择添加，不再要求手动输入新角色
+  try {
+    await clickTab('行星产物');
+    check('行星规划提供从全局角色添加的选择框和移出按钮', !!document.querySelector('#pane-planetary .planetary-global-select') && [...document.querySelectorAll('#pane-planetary button')].some((b) => text(b) === '移出行星规划'), text(document.querySelector('#pane-planetary .planetary-add')));
+    check('超过 12 个全局角色时，12 个 ESI 角色仍全部可选', document.querySelectorAll('#pane-planetary .planetary-global-select option').length >= 12, document.querySelectorAll('#pane-planetary .planetary-global-select option').length);
+  } catch (err) {
+    log.push({ name: '检查行星规划全局角色选择抛出异常', ok: false, detail: `${err?.stack ?? err}`.slice(0, 400) });
+  }
+  // ESI 角色与库存：不自动同步，点按钮才请求
+  try {
+    $('esi-btn').click();
+    await sleep(400);
+    check('角色与库存从顶部按钮打开面板，不占任务安排等页签', ![...document.querySelectorAll('.tab')].some((tab) => text(tab) === '角色与库存') && !$('esi-panel').hidden && /角色与库存/.test(text($('esi-panel'))) && !!document.querySelector('#esi-panel .esi-character') && window.__esiSyncCalls === 0, `syncCalls=${window.__esiSyncCalls}`);
+    [...document.querySelectorAll('#esi-panel button')].find((b) => text(b) === '手动同步').click();
+    await sleep(600);
+    const invText = text($('esi-panel'));
+    check('手动同步后才请求，并显示技能、资产、上次同步时间和已同步状态', window.__esiSyncCalls === 1 && /已同步技能/.test(invText) && /1 种物品类型/.test(invText) && /上次同步：/.test(invText), `syncCalls=${window.__esiSyncCalls}`);
+    check('库存表按清单外购物料显示已有、缺少和多余数量', [...document.querySelectorAll('#esi-panel th')].some((th) => text(th) === '缺少数量') && /不改变成本与利润计算/.test(invText), invText.slice(-120));
+    check('角色与库存新增中间产物区块（有自制中间产物时显示已有和待制造列）', /中间产物与已有资产/.test(text($('esi-panel'))) && (/当前生产清单没有自制的中间产物/.test(text($('esi-panel'))) || [...document.querySelectorAll('#esi-panel th')].some((th) => text(th) === '待制造')), text($('esi-panel')).slice(-200));
+    const foldSummaries = [...document.querySelectorAll('#esi-panel .esi-fold-summary')].map((el) => text(el));
+    check('已关联角色整体可折叠，外购物料按矿物 / 月矿 / 冰矿 / 发明材料等分类且各自可折叠，不显示行星材料', !!document.querySelector('#esi-panel .esi-role-fold') && document.querySelectorAll('#esi-panel .esi-inventory-group').length > 0 && foldSummaries.some((name) => /^(矿物|月矿|冰矿|发明材料)/.test(name)) && !foldSummaries.some((name) => /^行星材料/.test(name)), foldSummaries.join(' | '));
+    const ownedLink = document.querySelector('#esi-panel .esi-owned-link');
+    ownedLink.click();
+    await sleep(200);
+    const ownedDetail = text(document.querySelector('#esi-panel .esi-owned-detail'));
+    check('点击已有数量显示角色和位置明细', !!ownedDetail && /ESI角色/.test(ownedDetail) && /吉他 IV - 海军集会所/.test(ownedDetail), ownedDetail);
+    [...document.querySelectorAll('#esi-panel button')].find((b) => text(b) === '关闭').click();
+    await sleep(200);
+    await clickTab('行星产物');
+    await sleep(400);
+    const globalSelect = document.querySelector('#pane-planetary .planetary-global-select');
+    globalSelect.value = [...globalSelect.options].find((o) => /ESI角色/.test(text(o))).value;
+    [...document.querySelectorAll('#pane-planetary .planetary-add button')].find((b) => text(b) === '＋ 从全局角色添加').click();
+    await sleep(400);
+    const esiCard = [...document.querySelectorAll('#pane-planetary .planetary-card')].find((card) => /ESI角色/.test(text(card.querySelector('.char-name'))));
+    const esiSlots = esiCard ? [...esiCard.querySelectorAll('.planetary-slot')] : [];
+    const colonySlots = esiSlots.filter((slot) => slot.classList.contains('planetary-slot-colony'));
+    const colonySystems = colonySlots.map((slot) => text(slot.querySelector('.planetary-colony-system')));
+    check('同步的真实殖民地覆盖行星规划，跨星系的两个槽位分别显示各自星系', colonySystems.length === 2 && /吉他/.test(colonySystems[0]) && /佩里/.test(colonySystems[1]), colonySystems.join(' | '));
+    check('行星殖民地产物与等级显示在槽位上', !!esiCard && /殖民地等级 4/.test(text(esiCard)) && /水基液体/.test(text(esiCard)), text(esiCard)?.slice(-160));
+    check(
+      'ESI 角色游戏内已安排的产线只读：殖民地槽位没有星系 / 星球 / 层级 / 产物控件，只显示同步到的星球和产物',
+      colonySlots.length === 2 &&
+        colonySlots.every((slot) => slot.querySelectorAll('input, select, button').length === 0 && /游戏内已安排/.test(text(slot))) &&
+        /Jita I（温和行星）/.test(text(colonySlots[0])) &&
+        /水（Water）/.test(text(colonySlots[0])) &&
+        /Perim I（贫瘠行星）/.test(text(colonySlots[1])) &&
+        /核能燃料（Enriched Uranium）/.test(text(colonySlots[1])) &&
+        /不能在这里调整/.test(text(esiCard)),
+      colonySlots.map((slot) => text(slot)).join(' | '),
+    );
+    check(
+      'ESI 角色还没在游戏里安排的槽位仍然可以手动选星系',
+      esiSlots.length === 4 && esiSlots.slice(2).every((slot) => !!slot.querySelector('.planetary-system-input') && !slot.classList.contains('planetary-slot-colony')),
+      esiSlots.map((slot) => text(slot.querySelector('.planetary-slot-head'))).join(' | '),
+    );
+    const manualCard = [...document.querySelectorAll('#pane-planetary .planetary-card')].find((card) => !/ESI角色/.test(text(card.querySelector('.char-name'))));
+    check(
+      '手动角色的行星规划没有只读殖民地，星系 / 星球 / 产物控件照常',
+      !!manualCard && !manualCard.querySelector('.planetary-slot-colony') && manualCard.querySelectorAll('.planetary-slot select').length >= 6 && !/游戏内已安排/.test(text(manualCard)),
+      manualCard ? `${manualCard.querySelectorAll('.planetary-slot select').length} 个下拉框` : '没有手动角色卡片',
+    );
+    const cardOf = (name) => [...document.querySelectorAll('#pane-planetary .planetary-card')].find((card) => text(card.querySelector('.char-name')) === name);
+    cardOf('ESI角色').querySelector('.planetary-fold').click();
+    await sleep(250);
+    check('ESI 角色卡片折叠后的摘要带游戏内已安排的数量', cardOf('ESI角色').querySelector('.planetary-card-body').hidden && /已折叠 · 2 颗星球（2 个游戏内已安排）/.test(text(cardOf('ESI角色').querySelector('.char-head'))), text(cardOf('ESI角色').querySelector('.char-head')));
+    cardOf('ESI角色').querySelector('.planetary-fold').click();
+    await sleep(250);
+    check('ESI 角色卡片重新展开后只读殖民地和空槽位都在', cardOf('ESI角色').querySelectorAll('.planetary-slot').length === 4 && cardOf('ESI角色').querySelectorAll('.planetary-slot-colony').length === 2 && cardOf('ESI角色').querySelector('.planetary-card-body').hidden === false, '');
+    $('esi-btn').click();
+    await sleep(300);
+    check('重新打开面板和切换标签不会再次自动同步', window.__esiSyncCalls === 1 && !$('esi-panel').hidden, `syncCalls=${window.__esiSyncCalls}`);
+    [...document.querySelectorAll('#esi-panel button')].find((b) => text(b) === '关闭').click();
+    await sleep(150);
+    await clickTab('任务安排');
+    await sleep(300);
+    const taskPicker = document.querySelector('#pane-schedule .global-char-picker');
+    check('任务安排从完整全局名单选择角色，超过 12 人时 ESI 角色仍全部可选', !!taskPicker && taskPicker.options.length >= 12, taskPicker?.options.length);
+
+    // ESI 角色还没在游戏里安排的空槽位可以手动安排；再次同步后这些手动安排保留，游戏内殖民地仍然只读
+    await clickTab('行星产物');
+    await sleep(300);
+    const esiCardNow = () => [...document.querySelectorAll('#pane-planetary .planetary-card')].find((card) => /ESI角色/.test(text(card.querySelector('.char-name'))));
+    const freeSlot = () => esiCardNow()?.querySelectorAll('.planetary-slot')[2];
+    freeSlot().querySelector('.planetary-system-input').value = 'jita';
+    freeSlot().querySelector('.planetary-system-input').dispatchEvent(new Event('input', { bubbles: true }));
+    await sleep(400);
+    const jitaOption = [...esiCardNow().querySelectorAll('.planetary-system-option')].find((option) => /吉他/.test(text(option)));
+    jitaOption.click();
+    await sleep(400);
+    const takenOptions = [...freeSlot().querySelectorAll('.planetary-planet-select option')].filter((option) => option.disabled).map((option) => text(option));
+    freeSlot().querySelector('.planetary-planet-select').value = '40000102';
+    freeSlot().querySelector('.planetary-planet-select').dispatchEvent(new Event('change', { bubbles: true }));
+    await sleep(300);
+    check(
+      'ESI 角色空槽位可以手动安排星球，游戏内已有殖民地的星球在这个角色名下不能再选',
+      takenOptions.length === 1 && /Jita I/.test(takenOptions[0]) && !freeSlot().classList.contains('planetary-slot-colony') && freeSlot().querySelector('.planetary-planet-select')?.value === '40000102',
+      `${takenOptions.join(' | ')} / ${text(freeSlot())}`,
+    );
+    $('esi-btn').click();
+    await sleep(300);
+    [...document.querySelectorAll('#esi-panel button')].find((b) => text(b) === '手动同步').click();
+    await sleep(800);
+    [...document.querySelectorAll('#esi-panel button')].find((b) => text(b) === '关闭').click();
+    await sleep(200);
+    await clickTab('行星产物');
+    await sleep(400);
+    const resynced = esiCardNow() ? [...esiCardNow().querySelectorAll('.planetary-slot')] : [];
+    check(
+      '再次同步：游戏内殖民地仍然只读，空槽位里手动安排的星球保留',
+      window.__esiSyncCalls === 2 &&
+        resynced.length === 4 &&
+        resynced.slice(0, 2).every((slot) => slot.classList.contains('planetary-slot-colony') && !!slot.querySelector('.planetary-colony-system') && slot.querySelectorAll('input, select').length === 0) &&
+        !resynced[2].classList.contains('planetary-slot-colony') &&
+        /吉他/.test(resynced[2].querySelector('.planetary-system-input')?.value ?? '') &&
+        resynced[2].querySelector('.planetary-planet-select')?.value === '40000102' &&
+        !!resynced[3].querySelector('.planetary-system-input'),
+      resynced.map((slot) => text(slot.querySelector('.planetary-slot-head'))).join(' | '),
+    );
+  } catch (err) {
+    log.push({ name: '角色与库存操作抛出异常', ok: false, detail: `${err?.stack ?? err}`.slice(0, 400) });
   }
   check('运行期间没有脚本错误', errors.length === 0, errors.join(' | '));
   const failed = log.filter((entry) => !entry.ok);

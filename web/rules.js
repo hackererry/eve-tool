@@ -41,50 +41,34 @@ export const PI_P0_PLANETS = {
   2268: ['温和行星', '贫瘠行星', '海洋行星', '冰体行星', '气体行星', '风暴行星'], // 水基液体
   2073: ['温和行星', '贫瘠行星', '海洋行星', '冰体行星'], // 微生物
 };
+/** ESI 行星类型 ID -> 与 PI_P0_PLANETS 一致的星球类型名。 */
+export const PLANET_TYPE_NAMES = {
+  11: '温和行星',
+  12: '冰体行星',
+  13: '气体行星',
+  2014: '海洋行星',
+  2015: '熔岩行星',
+  2016: '贫瘠行星',
+  2017: '风暴行星',
+  2063: '等离子行星',
+};
+/** 高科技工业设施（四级产物）一般只能建在这两类行星上。 */
+export const PI_P4_PLANET_TYPES = ['贫瘠行星', '温和行星'];
+/** 行星统筹管理学最高 5 级，最多 6 个星球槽位。 */
+export const MAX_PLANET_SLOTS = 6;
+
+/** 行星统筹管理学等级（0–5）对应的星球槽位数：0 级 1 个，5 级 6 个。 */
+export function planetarySlots(level) {
+  return clamp(Math.round(Number(level) || 0), 0, 5) + 1;
+}
+
+/** ESI 行星 type_id 对应的中文类型名；未知类型返回 null。 */
+export function planetTypeName(typeId) {
+  return PLANET_TYPE_NAMES[Number(typeId)] ?? null;
+}
+
 /** 提炼改装件加成（百分点）：无 / T1 / T2。 */
 export const REFINE_RIG_BONUS = { 0: 0, 1: 1, 2: 3 };
-
-/**
- * 行星开发设施的资源占用（来源：EVE University「Planetary buildings」）：
- * 指挥中心升级 V 提供 CPU 25,415 tf / 电网 19,000 MW；
- * 一级用基础工业设施，二、三级用高级工业设施，四级用高科技工业设施（只能建在贫瘠 / 温和行星），
- * 另按每颗星球一座发射台估算。采集器与设施间链路不包含在内。
- */
-export const PI_COLONY = {
-  commandCenter: { cpu: 25415, power: 19000 },
-  facilities: {
-    basic: { cpu: 200, power: 800 },
-    advanced: { cpu: 500, power: 700 },
-    highTech: { cpu: 1100, power: 400 },
-    launchpad: { cpu: 3600, power: 700 },
-  },
-};
-
-/**
- * 按各类设施数量估算需要多少颗星球（约数）。
- * 每颗星球最多 10 座工业设施配 1 座发射台（至少 1 座发射台），CPU 与电网取更紧的一项，迭代到稳定。
- * @param {{basic?:number, advanced?:number, highTech?:number}} counts
- * @returns {{planets:number, cpu:number, power:number, launchpads:number}}
- */
-export function planetsForPi({ basic = 0, advanced = 0, highTech = 0 } = {}) {
-  const total = Math.max(0, basic + advanced + highTech);
-  if (!total) return { planets: 0, cpu: 0, power: 0, launchpads: 0 };
-  const cc = PI_COLONY.commandCenter;
-  const f = PI_COLONY.facilities;
-  const cpuOf = basic * f.basic.cpu + advanced * f.advanced.cpu + highTech * f.highTech.cpu;
-  const powerOf = basic * f.basic.power + advanced * f.advanced.power + highTech * f.highTech.power;
-  let planets = Math.max(1, Math.ceil(Math.max(cpuOf / cc.cpu, powerOf / cc.power)));
-  let launchpads = planets;
-  for (let i = 0; i < 30; i++) {
-    launchpads = Math.min(planets, Math.max(1, Math.ceil(total / 10)));
-    const cpu = cpuOf + launchpads * f.launchpad.cpu;
-    const power = powerOf + launchpads * f.launchpad.power;
-    const next = Math.max(1, Math.ceil(Math.max(cpu / cc.cpu, power / cc.power) - 1e-9));
-    if (next === planets) break;
-    planets = next;
-  }
-  return { planets, cpu: cpuOf + launchpads * f.launchpad.cpu, power: powerOf + launchpads * f.launchpad.power, launchpads };
-}
 
 /**
  * 按占比把一个整数分配给若干项（例如把星球总数分给各种一级行星产物）。
@@ -106,56 +90,6 @@ export function allocateByShare(weights, total = 0) {
   const byFraction = quotas.map((q, i) => ({ i, fraction: q - Math.floor(q), weight: values[i] })).sort((a, b) => b.fraction - a.fraction || b.weight - a.weight || a.i - b.i);
   for (let k = 0; remainder > 0 && k < byFraction.length; k++, remainder--) result[byFraction[k].i] += 1;
   return result;
-}
-
-/**
- * 反过来：给定星球数，按各产物的设施工时占比分配设施，使所有产物尽量同时完成，推算各产物的制造时间。
- * 每种产物至少 1 座设施（设施类型为 basic / advanced / highTech）；星球容量估算沿用 planetsForPi（含发射台）。
- * @param {{facility:string, facilityHours:number}[]} items
- * @param {number} planets
- * @returns {{feasible:boolean, minPlanets:number, days:number, facilities:number[], times:number[], counts:{basic:number,advanced:number,highTech:number}, colony:object}}
- */
-export function planetaryScheduleForPlanets(items, planets) {
-  const list = (items ?? []).filter((x) => x && (x.facilityHours ?? 0) > 0);
-  const countOf = (facilities) => {
-    const counts = { basic: 0, advanced: 0, highTech: 0 };
-    list.forEach((x, i) => {
-      if (counts[x.facility] != null) counts[x.facility] += facilities[i];
-    });
-    return counts;
-  };
-  if (!list.length) {
-    const empty = { basic: 0, advanced: 0, highTech: 0 };
-    return { feasible: true, minPlanets: 0, days: 0, facilities: [], times: [], counts: empty, colony: planetsForPi(empty) };
-  }
-  const p = Math.max(1, Math.floor(Number(planets) || 0));
-  const minimum = list.map(() => 1);
-  const minCounts = countOf(minimum);
-  const minColony = planetsForPi(minCounts);
-  if (minColony.planets > p) {
-    // 连每种产物 1 座设施都放不下：给出至少需要的星球数
-    return { feasible: false, minPlanets: minColony.planets, days: Infinity, facilities: list.map(() => 0), times: list.map(() => Infinity), counts: minCounts, colony: minColony };
-  }
-  const facilitiesFor = (days) => list.map((x) => Math.max(1, Math.ceil(x.facilityHours / (24 * days) - 1e-9)));
-  // 二分找能让设施装进 P 颗星球的最短工期；上界是每种产物 1 座设施时的最长工期
-  let lo = 0;
-  let hi = Math.max(...list.map((x) => x.facilityHours / 24));
-  let best = { facilities: minimum, counts: minCounts, colony: minColony };
-  for (let i = 0; i < 50; i++) {
-    const mid = (lo + hi) / 2;
-    if (!(mid > 0)) break;
-    const facilities = facilitiesFor(mid);
-    const counts = countOf(facilities);
-    const colony = planetsForPi(counts);
-    if (colony.planets <= p) {
-      best = { facilities, counts, colony };
-      hi = mid;
-    } else {
-      lo = mid;
-    }
-  }
-  const times = list.map((x, i) => x.facilityHours / (24 * best.facilities[i]));
-  return { feasible: true, minPlanets: minColony.planets, days: Math.max(...times), facilities: best.facilities, times, counts: best.counts, colony: best.colony };
 }
 
 const SECURITY_MULTIPLIER = { hs: 1, ls: 1.9, ns: 2.1 };
@@ -317,6 +251,19 @@ export function defaultSettings() {
 export const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
 
 /**
+ * 按倍数调整生产数量：四舍五入到整数，最少 1。
+ * 先按 9 位小数取整再去掉浮点误差（例如 3 × 0.1 = 0.30000000000000004、5 × 1.1 = 5.500000000000001）。
+ * @param {number} qty 原数量
+ * @param {number} factor 倍数
+ * @returns {number}
+ */
+export function scaleQuantity(qty, factor) {
+  const value = Number(qty) * Number(factor);
+  if (!Number.isFinite(value) || value <= 0) return 1;
+  return Math.max(1, Math.round(Number(value.toFixed(9))));
+}
+
+/**
  * 提炼选矿的成交量约束：settings.volumeConstraint 的四个阈值，取整并限制在可填范围内。
  * 成交历史每天才更新一次，这些阈值决定高密度矿能不能进入提炼方案：
  *   - strictDays：矿石的采购天数（所需数量 ÷ 日均可采购量）必须小于几天，先按它求解；
@@ -470,6 +417,8 @@ export function defaultJobTimeMultiplier(skills, activity, requiredSkills = [], 
 // ---- 角色与技能 -------------------------------------------------------------------
 
 /** 通用技能的 typeId：它们对一整类任务全局生效。其它技能只影响“要求该技能”的配方。 */
+/** 行星统筹管理学（决定可管理的殖民地数量）。 */
+export const PLANETARY_SKILL_ID = 2495;
 export const SKILL_IDS = {
   industry: 3380,
   advancedIndustry: 3388,
@@ -561,7 +510,34 @@ export function defaultCharacter(name) {
     name,
     skills: Object.fromEntries(CHARACTER_SKILLS.map((s) => [s.key, 5])),
     stages: [...TASK_STAGE_KEYS],
+    esiId: null,
+    esiSkillsAt: null,
   };
+}
+
+/** 通过 ESI 关联的新角色：技能先全部为 0，等手动同步后再填真实等级。 */
+export function linkedCharacter(name, esiId) {
+  return normalizeCharacter({ id: `esi-${esiId}`, name, skills: {}, esiId });
+}
+
+/**
+ * 把 ESI 技能快照映射成角色技能字段和行星统筹管理学等级。
+ * @param {{levels:Object<string,number>}} skillData
+ * @param {{general:Object<string,number>, encryption:number[], specialist:number[], planetary:number}} map
+ */
+export function skillsFromEsi(skillData, map) {
+  const levels = skillData?.levels ?? {};
+  const levelOf = (id) => clamp(Math.round(Number(levels[id]) || 0), 0, 5);
+  const skills = {};
+  for (const { key } of CHARACTER_SKILLS) {
+    if (key === 'specialist') skills.specialist = 0;
+    else if (key === 'encryption') skills.encryption = 0;
+    else skills[key] = levelOf(map?.general?.[key]);
+  }
+  skills.encryption = Math.max(0, ...(map?.encryption ?? []).map(levelOf));
+  const specialistIds = map?.specialist ?? [];
+  skills.specialist = specialistIds.length ? Math.round(specialistIds.reduce((sum, id) => sum + levelOf(id), 0) / specialistIds.length) : 0;
+  return { skills, planetaryLevel: levelOf(map?.planetary ?? PLANETARY_SKILL_ID) };
 }
 
 /**
@@ -573,7 +549,8 @@ export function normalizeCharacter(char) {
   for (const { key } of CHARACTER_SKILLS) skills[key] = clamp(Math.round(Number(char?.skills?.[key]) || 0), 0, 5);
   applySkillPrerequisites(skills);
   const stages = Array.isArray(char?.stages) ? TASK_STAGE_KEYS.filter((key) => char.stages.includes(key)) : [...TASK_STAGE_KEYS];
-  return { id: char?.id ?? null, name: char?.name ?? '', skills, stages };
+  const esiId = Number.isSafeInteger(Number(char?.esiId)) && Number(char.esiId) > 0 ? Number(char.esiId) : null;
+  return { id: char?.id ?? null, name: char?.name ?? '', skills, stages, esiId, esiSkillsAt: char?.esiSkillsAt ? String(char.esiSkillsAt) : null };
 }
 
 /** 角色的任务槽数。基础 1 个；高级技能有前置要求，没学到前置时不算。 */

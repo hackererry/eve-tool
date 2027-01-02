@@ -4,6 +4,12 @@
   const mock = window.__MOCK;
   // 模拟服务端工作区存储：GET 取当前内容，PUT 校验 baseRev 后递增 rev 保存
   let workspace = { version: 1, rev: 0, updatedAt: null, state: null, plans: null };
+  // 模拟 ESI：初始只有已关联角色，快照为空；点手动同步后才写入快照
+  const esiLinked = { ...mock.esi.linked, sections: JSON.parse(JSON.stringify(mock.esi.linked.sections)) };
+  let esiStatus = { configured: true, redirectUri: 'http://mock.local/api/esi/callback', requiredScopes: esiLinked.scopes, characters: [esiLinked, ...(mock.esi.extraLinked ?? [])] };
+  let esiSnapshots = [];
+  window.__esiSyncCalls = 0;
+  const syncedAt = '2027-01-01T01:00:00.000Z';
   // 模拟热门成品后台同步：同一时间只能有一个任务
   let hotSync = { state: 'idle', message: '', startedAt: null, finishedAt: null };
   const hotStatus = () => ({ ...hotSync, cacheAvailable: true, cachedAt: mock.hot.generatedAt });
@@ -61,6 +67,28 @@
       return answer(200, { hub: mock.meta.hubs[0], provider: mock.provider, stale: false, prices, missing, adjusted });
     }
     if (route === 'GET /api/systems') return answer(200, mock.systems);
+    if (route === 'GET /api/planetary/catalog') return answer(200, mock.planetaryCatalog);
+    if (route === 'GET /api/esi/status') return answer(200, esiStatus);
+    if (route === 'PUT /api/esi/config') {
+      esiStatus = { ...esiStatus, configured: true };
+      return answer(200, esiStatus);
+    }
+    if (route === 'GET /api/esi/snapshots') return answer(200, { snapshots: esiSnapshots });
+    if (route === 'POST /api/esi/sync') {
+      window.__esiSyncCalls++;
+      // 每次同步行星快照的时间都变：前端据此把真实殖民地重新写进行星规划
+      const snapshot = JSON.parse(JSON.stringify(mock.esi.snapshot));
+      snapshot.sections.planets.at = new Date(Date.parse(snapshot.sections.planets.at) + window.__esiSyncCalls * 60_000).toISOString();
+      esiSnapshots = [snapshot];
+      const synced = { at: syncedAt, error: null, hasData: true };
+      esiStatus = { ...esiStatus, characters: [{ ...esiLinked, sections: { skills: synced, assets: synced, planets: synced } }, ...(mock.esi.extraLinked ?? [])] };
+      return answer(200, { results: [{ characterId: 90000001, ok: true, sections: { skills: { ok: true }, assets: { ok: true }, planets: { ok: true } } }], status: esiStatus });
+    }
+    if (route === 'GET /api/system-planets') {
+      const systemId = Number(url.searchParams.get('system'));
+      const planets = mock.planetsBySystem?.[systemId];
+      return planets ? answer(200, { systemId, planets, source: 'cache' }) : answer(404, { error: '未知星系' });
+    }
     if (route === 'GET /api/cost-index') {
       const entry = mock.indices[url.searchParams.get('system')] ?? {};
       return answer(200, {

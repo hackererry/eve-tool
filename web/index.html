@@ -26,6 +26,7 @@
         <select id="hub" aria-label="贸易枢纽"></select>
       </label>
       <button id="hot-btn" class="btn" type="button" title="Jita 热门成品：按近 7 / 30 天日均销量排行">热门成品</button>
+      <button id="esi-btn" class="btn" type="button" title="ESI 角色、手动同步与库存缺口">角色与库存</button>
       <button id="refresh" class="btn" type="button" title="忽略缓存，重新获取市场价格与星系成本指数">刷新价格</button>
     </div>
   </header>
@@ -70,6 +71,7 @@
   </main>
 
   <div id="hot-panel" class="hot-overlay" hidden></div>
+  <div id="esi-panel" class="esi-overlay" hidden></div>
   <div id="tooltip" class="tooltip" role="tooltip" hidden></div>
   <div id="toast" class="toast" hidden></div>
   <script type="module" src="/app.js"></script>

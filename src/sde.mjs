@@ -8,7 +8,7 @@ import { join } from 'node:path';
 
 const readJson = (file) => JSON.parse(readFileSync(file, 'utf8'));
 
-import { CLASS_LABELS } from '../web/rules.js';
+import { CLASS_LABELS, ENCRYPTION_SKILL_IDS, PI_P0_PLANETS, PI_P4_PLANET_TYPES, PLANETARY_SKILL_ID, SKILL_IDS } from '../web/rules.js';
 
 // 物品类别的中文名称与前端共用一份，避免两边不一致
 export { CLASS_LABELS };
@@ -80,6 +80,8 @@ export class Sde {
     }
 
     const pi = readJson(join(this.dir, 'pi.json'));
+    /** 行星示意图编号 -> 产物 id。 */
+    this.piSchematic = new Map(Object.entries(pi).map(([outId, sc]) => [Number(sc.sid), Number(outId)]));
     for (const [outIdStr, sc] of Object.entries(pi)) {
       const outId = Number(outIdStr);
       const recipe = { k: 'pi', sid: sc.sid, out: sc.o, time: sc.t, mats: sc.i, skills: [], maxRuns: Infinity, tech: 0, bpo: false };
@@ -200,6 +202,55 @@ export class Sde {
     }
     out.sort((a, b) => a.score - b.score || b.s[3] - a.s[3] || a.s[1].localeCompare(b.s[1]));
     return out.slice(0, limit).map(({ s }) => ({ id: s[0], en: s[1], zh: s[2], security: s[3], regionId: s[4], region: this.regions[s[4]] ?? null }));
+  }
+
+  /** 行星产物目录：P1–P4 的 id、名称、层级，以及按行星类型筛选 / 提示所需的信息。 */
+  planetaryCatalog() {
+    const order = { pi1: 0, pi2: 1, pi3: 2, pi4: 3 };
+    const products = [];
+    for (const [id, t] of this.types) {
+      if (!(t[9] in order)) continue;
+      const tier = t[9];
+      let planetTypes = null;
+      if (tier === 'pi1') {
+        const types = new Set();
+        for (const recipe of this.recipesByProduct.get(id) ?? []) {
+          if (recipe.k !== 'pi') continue;
+          for (const [p0] of recipe.mats ?? []) for (const type of PI_P0_PLANETS[p0] ?? []) types.add(type);
+        }
+        planetTypes = [...types];
+      }
+      products.push({
+        id,
+        en: t[0],
+        zh: t[1],
+        tier,
+        planetTypes,
+        recommendedPlanetTypes: tier === 'pi4' ? [...PI_P4_PLANET_TYPES] : null,
+      });
+    }
+    products.sort((a, b) => order[a.tier] - order[b.tier] || a.zh.localeCompare(b.zh, 'zh'));
+    return { products };
+  }
+
+  /** ESI 技能等级到界面角色技能字段的映射，以及“专业配方技能”平均值的技能范围。 */
+  esiSkillMap() {
+    const general = { ...SKILL_IDS };
+    const encryption = [...ENCRYPTION_SKILL_IDS];
+    const exclude = new Set([...Object.values(SKILL_IDS), ...ENCRYPTION_SKILL_IDS, PLANETARY_SKILL_ID]);
+    const specialist = new Set();
+    for (const recipes of this.recipesByProduct.values()) {
+      for (const recipe of recipes) {
+        if (recipe.k !== 'manufacture' && recipe.k !== 'reaction') continue;
+        for (const [skillId] of recipe.skills ?? []) if (!exclude.has(skillId)) specialist.add(skillId);
+      }
+    }
+    return { general, encryption, specialist: [...specialist], planetary: PLANETARY_SKILL_ID };
+  }
+
+  /** 行星示意图对应的产物 id；没有则返回 null。 */
+  planetaryProductOfSchematic(schematicId) {
+    return this.piSchematic?.get(Number(schematicId)) ?? null;
   }
 
   // ---- 工艺图 -------------------------------------------------------------------

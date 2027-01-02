@@ -73,8 +73,7 @@ function characterCard(char, index, characters, setCharacters) {
     h('div', { class: 'char-actions' },
       h('button', { type: 'button', class: 'btn btn-sm', onclick: () => update({ skills: applySkillPrerequisites(Object.fromEntries(CHARACTER_SKILLS.map((s) => [s.key, 5]))) }) }, '全部 5 级'),
       h('button', { type: 'button', class: 'btn btn-sm', onclick: () => update({ skills: Object.fromEntries(CHARACTER_SKILLS.map((s) => [s.key, 0])) }) }, '全部 0 级'),
-      h('button', { type: 'button', class: 'btn btn-sm', onclick: () => setCharacters([...characters, { ...char, id: undefined, name: `${char.name || `角色 ${index + 1}`} 副本` }]) }, '复制'),
-      h('button', { type: 'button', class: 'btn btn-sm', disabled: characters.length > 1 ? null : true, onclick: () => setCharacters(characters.filter((c, i) => i !== index)) }, '删除'),
+      h('button', { type: 'button', class: 'btn btn-sm', disabled: characters.length > 1 ? null : true, title: '只从当前方案移除，不删除全局角色', onclick: () => setCharacters(characters.filter((c, i) => i !== index)) }, '移出方案'),
     ),
   );
 }
@@ -289,13 +288,24 @@ function makeApplyBar({ draftDirty, applyCharacters, discardCharacters }) {
   );
 }
 
-/** 角色卡片与“添加角色”按钮。 */
-function makeCharacterEditor({ characters, setCharacters }) {
+/** 角色卡片与“从全局角色名单添加”控件。 */
+function makeCharacterEditor({ characters, availableCharacters = [], addExistingCharacter, setCharacters }) {
+  const picker = h('select', { class: 'global-char-picker', 'aria-label': '选择已维护的全局角色' },
+    ...availableCharacters.map((char) => h('option', { value: char.id }, `${char.name}${char.esiId ? '（ESI）' : ''}`)));
+  const add = () => {
+    if (picker.value) addExistingCharacter?.(picker.value);
+  };
   return h(
     'div',
     { id: 'schedule-character-editor' },
     h('div', { class: 'char-cards' }, ...characters.map((char, index) => characterCard(char, index, characters, setCharacters))),
-    h('button', { type: 'button', class: 'btn', onclick: () => setCharacters([...characters, defaultCharacter(`角色 ${characters.length + 1}`)]) }, '＋ 添加角色'),
+    h('div', { class: 'global-char-add' },
+      availableCharacters.length
+        ? [picker, h('button', { type: 'button', class: 'btn', onclick: add }, '＋ 从全局角色添加')]
+        : null,
+      h('button', { type: 'button', class: 'btn', onclick: () => setCharacters([...characters, defaultCharacter(`角色 ${characters.length + 1}`)]) }, '＋ 新建并添加角色'),
+      h('span', { class: 'muted' }, availableCharacters.length ? '从全局角色名单选择已登录 / 维护好的角色；技能修改会保存到全局角色' : '全局角色都已加入当前方案；也可以新建一个全局角色'),
+    ),
   );
 }
 
@@ -317,7 +327,7 @@ export function renderScheduleDraft(container, args) {
  * @param {HTMLElement} container
  * @param {{result:object, schedule:object, characters:object[], draftDirty:boolean, setCharacters:Function, applyCharacters:Function, discardCharacters:Function, setSplitJobs:Function, setPlanCycleDays:Function, showProduct:Function}} args
  */
-export function renderSchedule(container, { result, schedule, characters, draftDirty = false, setCharacters, applyCharacters, discardCharacters, setSplitJobs, setPlanCycleDays }) {
+export function renderSchedule(container, { result, schedule, characters, availableCharacters = [], draftDirty = false, setCharacters, addExistingCharacter, applyCharacters, discardCharacters, setSplitJobs, setPlanCycleDays }) {
   const s = result.summary;
   const hours = schedule.makespan / 3600;
   const stalled = schedule.unscheduled;
@@ -387,7 +397,7 @@ export function renderSchedule(container, { result, schedule, characters, draftD
     applyBar,
     h('section', { class: 'group' },
       h('h3', null, '角色', h('span', { class: 'muted' }, '任务槽由“大规模生产 / 反应 / 实验室运作”几项技能决定；做得快慢和能否执行某道工序看其它技能；每个角色可勾选负责的制造阶段，未勾选的阶段不会派给该角色')),
-      makeCharacterEditor({ characters, setCharacters }),
+      makeCharacterEditor({ characters, availableCharacters, addExistingCharacter, setCharacters }),
     ),
     h('section', { class: 'group' },
       h('h3', null, '时间轴', h('span', { class: 'muted' }, schedule.scheduled.length ? '每一行是一个角色的一个任务槽' : '没有可排程的工序')),

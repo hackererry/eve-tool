@@ -54,8 +54,7 @@ const DIRECT_PI_CLASSES = [...PI_TIERS, 'pi0'];
 
 /**
  * 汇总选中的工艺树里的行星开发内容，供「行星产物」页展示：
- *  - tiers：自产的一级～四级行星产物（四级→一级），含数量、周期、成本，以及产线排布需要的单周期耗时、
- *    每周期产量、设施类型、设施工时和上下游设施配比；
+ *  - tiers：自产的一级～四级行星产物（四级→一级），含数量、周期、成本；
  *  - direct：成品配方直接消耗的行星材料（按物品合并，标出用在哪些成品上）；
  *  - p0：自产一级行星产物所需的行星原料（P0）。
  */
@@ -73,63 +72,16 @@ function summarizePlanetary(roots, nodes) {
     });
   }
 
-  const round4 = (value) => Math.round(value * 1e4) / 1e4;
   const piRecipeOf = (id) => nodes[id]?.recipes?.find((r) => r.k === 'pi') ?? null;
-  /**
-   * 每 1 座生产某种行星产物的设施满负荷连续生产时，需要搭配多少座各级上游设施、消耗多少 P0（每小时）。
-   * 设施自身所在层级计 1（例如 1 座 P2 设施：pi2 = 1，pi1 = 2）。
-   */
-  const ratioCache = new Map();
-  const ratioOf = (id) => {
-    if (ratioCache.has(id)) return ratioCache.get(id);
-    const recipe = piRecipeOf(id);
-    const cls = nodes[id]?.cls;
-    if (!recipe || !PI_TIERS.includes(cls) || !(recipe.time > 0)) return null;
-    const capacityPerHour = recipe.out > 0 ? (recipe.out * 3600) / recipe.time : 0;
-    const ratio = { pi1: 0, pi2: 0, pi3: 0, pi4: 0, p0PerHour: 0, capacityPerHour };
-    ratio[cls] = 1;
-    ratioCache.set(id, ratio); // PI 配方没有环；先登记，异常数据也不会无限递归
-    for (const [matId, qty] of recipe.mats ?? []) {
-      const perHour = qty * (3600 / recipe.time);
-      const matCls = nodes[matId]?.cls;
-      if (matCls === 'pi0') {
-        ratio.p0PerHour += perHour;
-        continue;
-      }
-      if (!PI_TIERS.includes(matCls)) continue;
-      const upstream = ratioOf(matId);
-      if (!upstream || !(upstream.capacityPerHour > 0)) continue;
-      const facilities = perHour / upstream.capacityPerHour;
-      for (const key of PI_TIERS) ratio[key] += facilities * upstream[key];
-      ratio.p0PerHour += facilities * upstream.p0PerHour;
-    }
-    return ratio;
-  };
 
   const tiers = [];
   for (const cls of PI_TIERS) {
     const items = [...byId.values()]
       .filter((x) => x.cls === cls)
       .map((x) => {
-        const recipe = piRecipeOf(x.id);
-        const ratio = ratioOf(x.id);
         return {
           ...x,
           unitCost: x.qty > 0 ? x.cost / x.qty : 0,
-          time: recipe?.time ?? null, // 单周期秒数
-          out: recipe?.out ?? null, // 每周期产量
-          facility: cls === 'pi1' ? 'basic' : cls === 'pi4' ? 'highTech' : 'advanced', // 一级用基础工业设施，二、三级用高级工业设施，四级用高科技工业设施
-          facilityHours: recipe?.time > 0 ? round4((x.cycles * recipe.time) / 3600) : null, // 设施工时（设施·小时）
-          ratio: ratio
-            ? {
-                pi1: round4(ratio.pi1),
-                pi2: round4(ratio.pi2),
-                pi3: round4(ratio.pi3),
-                pi4: round4(ratio.pi4),
-                p0PerHour: round4(ratio.p0PerHour),
-                capacityPerHour: round4(ratio.capacityPerHour),
-              }
-            : null,
         };
       });
     if (!items.length) continue;
