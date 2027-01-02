@@ -27,6 +27,7 @@
     check('成本指数已生效（安装费不为 0）', /安装费 [1-9]/.test(text(document.querySelector('#pane-tree tr.is-root .detail'))), text(document.querySelector('#pane-tree tr.is-root .detail')));
     check('页脚显示数据版本与价格来源', /SDE .+ · .+ · 价格 /.test(text($('data-note'))), text($('data-note')));
     check('地址栏记录了当前视图', /p=\d+/.test(location.hash), location.hash);
+    check('方案栏不显示 null 或 undefined 文字', !/\bnull\b|\bundefined\b/.test(text($('plan-bar'))), text($('plan-bar')).slice(0, 160));
     check(
       '生产清单与汇总显示成品体积及清单总体积',
       /m³\/件/.test(text($('plan'))) &&
@@ -143,13 +144,13 @@
     }
 
     // 3) 标签页切换
-    const tabIds = { 工艺树: 'tree', 原材料汇总: 'raw', 中间产物: 'intermediates', 行星产物: 'planetary', 提炼方案: 'refine', 成本构成: 'cost', 任务安排: 'schedule' };
+    const tabIds = { 工艺树: 'tree', 原材料汇总: 'raw', 中间产物: 'intermediates', 物料缺口: 'materials', 行星产物: 'planetary', 提炼方案: 'refine', 成本构成: 'cost', 任务安排: 'schedule' };
     for (const [name, id] of Object.entries(tabIds)) {
       await clickTab(name);
       const pane = document.querySelector('.pane:not([hidden])');
       check(`切换到“${name}”`, pane?.id === `pane-${id}` && pane.textContent.trim().length > 50 && location.hash.includes(`tab=${id}`), `${pane?.children.length} 个子元素`);
     }
-    check('各标签页都没有把空值渲染成文字', !/\bnull\b|\bundefined\b/.test(text($('pane-cost')) + text($('pane-raw')) + text($('pane-intermediates')) + text($('pane-planetary')) + text($('pane-refine'))), '');
+    check('各标签页都没有把空值渲染成文字', !/\bnull\b|\bundefined\b/.test(text($('pane-cost')) + text($('pane-raw')) + text($('pane-intermediates')) + text($('pane-materials')) + text($('pane-planetary')) + text($('pane-refine'))), '');
     // 全流程自制的地精灵 II 有反应产物和组件两类中间产物
     const intermediateGroups = [...document.querySelectorAll('#pane-intermediates .group h3')].map((h) => text(h));
     check(
@@ -882,14 +883,40 @@
     $('esi-btn').click();
     await sleep(400);
     check('角色与库存从顶部按钮打开面板，不占任务安排等页签', ![...document.querySelectorAll('.tab')].some((tab) => text(tab) === '角色与库存') && !$('esi-panel').hidden && /角色与库存/.test(text($('esi-panel'))) && !!document.querySelector('#esi-panel .esi-character') && window.__esiSyncCalls === 0, `syncCalls=${window.__esiSyncCalls}`);
+    let releaseSync;
+    window.__esiSyncGate = new Promise((resolve) => { releaseSync = resolve; });
     [...document.querySelectorAll('#esi-panel button')].find((b) => text(b) === '手动同步').click();
+    await sleep(80);
+    const syncButtons = [...document.querySelectorAll('#esi-panel .esi-character-head button')].filter((b) => /手动同步|同步中/.test(text(b)));
+    check('同步一个角色时只禁用该角色的按钮，其他角色仍可点击', syncButtons.length > 1 && syncButtons[0].disabled && text(syncButtons[0]) === '同步中…' && !syncButtons[1].disabled, syncButtons.slice(0, 2).map((b) => `${text(b)}:${b.disabled}`).join(' | '));
+    window.__esiSyncGate = null;
+    releaseSync();
     await sleep(600);
     const invText = text($('esi-panel'));
     check('手动同步后才请求，并显示技能、资产、上次同步时间和已同步状态', window.__esiSyncCalls === 1 && /已同步技能/.test(invText) && /1 种物品类型/.test(invText) && /上次同步：/.test(invText), `syncCalls=${window.__esiSyncCalls}`);
     check('库存表按清单外购物料显示已有、缺少和多余数量', [...document.querySelectorAll('#esi-panel th')].some((th) => text(th) === '缺少数量') && /不改变成本与利润计算/.test(invText), invText.slice(-120));
+    check('角色与库存显示全部库存总览和所需蓝图', /全部库存总览/.test(invText) && !!document.querySelector('#esi-inventory-search') && /所需蓝图/.test(invText), invText.slice(0, 160));
+    const bpSection = [...document.querySelectorAll('#esi-panel .group')].find((group) => [...group.querySelectorAll('h3')].some((h) => /^所需蓝图/.test(text(h))));
+    check('所需蓝图按类别分组，发明蓝图标明无原图并合并同位置拷贝图数量', /发明蓝图（拷贝图，无原图）/.test(invText) && /地精灵 II 蓝图/.test(invText) && /剩余 10 runs × 2/.test(invText) && /吉他 IV - 海军集会所/.test(invText), text(bpSection).slice(-160));
+    check('方案栏不再放所需蓝图', !/所需蓝图/.test(text($('plan-bar'))), text($('plan-bar')).slice(-120));
+    check('所需蓝图与中间产物区块同级，且不再整体折叠', !!bpSection && !/中间产物与已有资产/.test(text(bpSection)) && !bpSection.querySelector('.esi-blueprint-fold') && !!bpSection.querySelector('h3'), text(bpSection)?.slice(0, 80));
+    const bpGroup = [...document.querySelectorAll('#esi-panel .esi-inventory-group')].find((group) => /发明蓝图/.test(text(group.querySelector('summary'))));
+    const bpGroupSummary = bpGroup?.querySelector('summary');
+    if (bpGroup && bpGroupSummary && bpGroup.open) {
+      bpGroupSummary.click();
+      await sleep(60);
+      const closed = !bpGroup.open;
+      bpGroupSummary.click();
+      await sleep(60);
+      check('蓝图类别与其它二级分类一样是带框可折叠卡片', closed && bpGroup.open && bpGroup.classList.contains('esi-inventory-group'), `closed=${closed} open=${bpGroup.open}`);
+    } else {
+      check('蓝图类别与其它二级分类一样是带框可折叠卡片', false, '未找到带框的蓝图类别');
+    }
     check('角色与库存新增中间产物区块（有自制中间产物时显示已有和待制造列）', /中间产物与已有资产/.test(text($('esi-panel'))) && (/当前生产清单没有自制的中间产物/.test(text($('esi-panel'))) || [...document.querySelectorAll('#esi-panel th')].some((th) => text(th) === '待制造')), text($('esi-panel')).slice(-200));
     const foldSummaries = [...document.querySelectorAll('#esi-panel .esi-fold-summary')].map((el) => text(el));
     check('已关联角色整体可折叠，外购物料按矿物 / 月矿 / 冰矿 / 发明材料等分类且各自可折叠，不显示行星材料', !!document.querySelector('#esi-panel .esi-role-fold') && document.querySelectorAll('#esi-panel .esi-inventory-group').length > 0 && foldSummaries.some((name) => /^(矿物|月矿|冰矿|发明材料)/.test(name)) && !foldSummaries.some((name) => /^行星材料/.test(name)), foldSummaries.join(' | '));
+    const allSummaries = [...document.querySelectorAll('#esi-panel details > summary')];
+    check('角色与库存里各级折叠使用统一样式', allSummaries.length > 0 && allSummaries.every((summary) => summary.classList.contains('esi-fold-summary')), `${allSummaries.length} 个折叠标题`);
     const ownedLink = document.querySelector('#esi-panel .esi-owned-link');
     ownedLink.click();
     await sleep(200);
@@ -897,6 +924,9 @@
     check('点击已有数量显示角色和位置明细', !!ownedDetail && /ESI角色/.test(ownedDetail) && /吉他 IV - 海军集会所/.test(ownedDetail), ownedDetail);
     [...document.querySelectorAll('#esi-panel button')].find((b) => text(b) === '关闭').click();
     await sleep(200);
+    await clickTab('物料缺口');
+    const needsText = text($('pane-materials'));
+    check('物料缺口汇总已同步角色的资产并显示仍需数量', /已汇总 [1-9]\d* 个角色的资产快照/.test(needsText) && /仍需(制造|获取)/.test(needsText), needsText.slice(0, 120));
     await clickTab('行星产物');
     await sleep(400);
     const globalSelect = document.querySelector('#pane-planetary .planetary-global-select');
@@ -1029,6 +1059,9 @@
     await sleep(800);
     [...document.querySelectorAll('#esi-panel button')].find((b) => text(b) === '关闭').click();
     await sleep(200);
+    await clickTab('物料缺口');
+    const resyncNeedsText = text($('pane-materials'));
+    check('再次同步后物料缺口仍按资产快照显示', /已汇总 [1-9]\d* 个角色的资产快照/.test(resyncNeedsText), resyncNeedsText.slice(0, 120));
     await clickTab('行星产物');
     await sleep(400);
     const resynced = esiCardNow() ? [...esiCardNow().querySelectorAll('.planetary-slot')] : [];

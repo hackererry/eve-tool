@@ -99,7 +99,7 @@ function buildSnapshot() {
           missingScopes: [],
           needsReauth: false,
           lastError: null,
-          sections: { skills: { at: null, error: null, hasData: false }, assets: { at: null, error: null, hasData: false }, planets: { at: null, error: null, hasData: false } },
+          sections: { skills: { at: null, error: null, hasData: false }, assets: { at: null, error: null, hasData: false }, blueprints: { at: null, error: null, hasData: false }, planets: { at: null, error: null, hasData: false } },
         },
         // 额外 11 个只关联、未同步的角色：连同 ESI角色 共 12 个，加上手动角色后超过原来的 12 人上限
         extraLinked: Array.from({ length: 11 }, (_, i) => ({
@@ -109,7 +109,7 @@ function buildSnapshot() {
           missingScopes: [],
           needsReauth: false,
           lastError: null,
-          sections: { skills: { at: null, error: null, hasData: false }, assets: { at: null, error: null, hasData: false }, planets: { at: null, error: null, hasData: false } },
+          sections: { skills: { at: null, error: null, hasData: false }, assets: { at: null, error: null, hasData: false }, blueprints: { at: null, error: null, hasData: false }, planets: { at: null, error: null, hasData: false } },
         })),
         snapshot: {
           characterId: 90000001,
@@ -117,6 +117,7 @@ function buildSnapshot() {
           sections: {
             skills: { at: '2027-01-01T00:00:00.000Z', data: { levels: { 3380: 5, 3387: 4, 2495: 3 }, names: { 3380: { en: 'Industry', zh: '工业理论' }, 3387: { en: 'Mass Production', zh: '批量生产学' }, 2495: { en: 'Interplanetary Consolidation', zh: '行星统筹管理学' } } }, error: null },
             assets: { at: '2027-01-01T00:00:00.000Z', data: { totals: { 20419: 1 }, pages: 1, items: 1, holdings: [{ typeId: 20419, locationId: 60003760, location: '吉他 IV - 海军集会所', qty: 1 }] }, error: null },
+            blueprints: { at: '2027-01-01T00:00:00.000Z', data: { format: 2, originals: [{ typeId: 2455, itemId: 20, locationId: 60003760, location: '吉他 IV - 海军集会所', locationFlag: 'Hangar', materialEfficiency: 10, timeEfficiency: 20 }], copies: [{ typeId: 2457, itemId: 21, locationId: 60003760, location: '吉他 IV - 海军集会所', locationFlag: 'Hangar', materialEfficiency: 2, timeEfficiency: 4, runs: 10 }, { typeId: 2457, itemId: 22, locationId: 60003760, location: '吉他 IV - 海军集会所', locationFlag: 'Hangar', materialEfficiency: 2, timeEfficiency: 4, runs: 10 }], copyCount: 2, pages: 1 }, error: null },
             // 殖民地带设施明细和采集程序：Jita I 有 2 座水工厂、采集充足（6 个头每周期 2000，一天的程序）；Perim I 有 1 座核能燃料工厂
             planets: { at: '2027-01-01T00:00:00.000Z', data: { colonies: [
               {

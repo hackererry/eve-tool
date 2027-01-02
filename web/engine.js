@@ -49,6 +49,115 @@ const MAX_PASSES = 8;
 const UNIT_TOLERANCE = 0.002;
 const PI_TIERS = ['pi4', 'pi3', 'pi2', 'pi1'];
 
+/**
+ * 把当前方案选中的获取方式整理成“物料路线”，供按库存重算缺口（material-needs.js）。
+ * 只有制造 / 反应可以继续展开；购买、行星开发和提炼都是终点。用料仍沿用引擎的倍率、按任务取整和发明耗材口径。
+ */
+function collectMaterialRoutes(roots, nodes, { batchMode = 'scaled', decryptors = [] } = {}) {
+  const routes = new Map();
+  const none = () => [];
+  const infoOf = (id, forcedCls) => {
+    const node = nodes[id];
+    const dec = decryptors.find((d) => Number(d.id) === Number(id));
+    return { zh: node?.zh ?? dec?.zh ?? '', en: node?.en ?? dec?.en ?? `#${id}`, cls: forcedCls ?? node?.cls ?? 'other' };
+  };
+  const terminal = (node, method) => {
+    const recipe = nodes[node.id]?.recipes?.[node.recipe];
+    return {
+      id: node.id, zh: node.zh || `#${node.id}`, en: node.en || `#${node.id}`, cls: node.cls || 'other',
+      method, expandable: false, out: null, k: method === 'planetary' ? 'pi' : null, tech: recipe?.tech ?? null,
+      bp: recipe?.bp ?? null, bpo: false,
+      inputIds: [], inputsFor: none, runsFor: () => 0, scaledIntermediate: false,
+    };
+  };
+  const conflict = (a, b) => ({
+    id: a.id, zh: a.zh, en: a.en, cls: a.cls, method: 'conflict', conflict: true,
+    conflictMethods: [...new Set([a.method, b.method])], expandable: false, out: null,
+    k: a.k ?? b.k ?? null, tech: a.tech ?? b.tech ?? null, bp: a.bp ?? b.bp ?? null, bpo: false,
+    inputIds: [], inputsFor: none, runsFor: () => 0, scaledIntermediate: false,
+  });
+  const record = (route) => {
+    const old = routes.get(route.id);
+    if (!old) { routes.set(route.id, route); return; }
+    if (old.conflict) return;
+    if (old.expandable && route.expandable) {
+      if (old.specKey === route.specKey) return;
+      routes.set(route.id, conflict(old, route));
+      return;
+    }
+    if (!old.expandable && !route.expandable && old.method === route.method) return;
+    routes.set(route.id, conflict(old, route));
+  };
+  const routeOf = (node) => {
+    if (node.kind === 'buy') return terminal(node, 'buy');
+    if (node.kind === 'refine') return terminal(node, 'refine');
+    if (node.kind === 'none') return terminal(node, 'unknown');
+    if (node.kind !== 'make') return null;
+    if (node.k === 'pi') return terminal(node, 'planetary');
+    const recipe = nodes[node.id]?.recipes?.[node.recipe];
+    if (!recipe || (node.k !== 'manufacture' && node.k !== 'reaction')) return terminal(node, 'unknown');
+    const detail = node.detail ?? {};
+    const materialMultiplier = detail.materialMultiplier ?? 1;
+    const maxRuns = detail.maxRuns ?? recipe.maxRuns ?? Infinity;
+    const rawBpc = detail.bpc;
+    const bpc = rawBpc && rawBpc.runs > 0
+      ? { runs: rawBpc.runs, attempts: Number(rawBpc.attempts) || 1, datacores: rawBpc.datacores ?? [], decryptor: rawBpc.decryptor ?? null }
+      : null;
+    const bpcKey = bpc ? [bpc.runs, bpc.attempts, bpc.decryptor, ...bpc.datacores.map((d) => [d.id, d.qty])] : null;
+    const inputIds = new Set(recipe.mats.map(([id]) => Number(id)));
+    if (bpc) {
+      for (const d of bpc.datacores) inputIds.add(Number(d.id));
+      if (bpc.decryptor != null) inputIds.add(Number(bpc.decryptor));
+    }
+    const inputsFor = (runs, scaled = false) => {
+      if (!(runs > 0)) return [];
+      const totals = new Map();
+      const info = new Map();
+      const add = (id, qty, forcedCls) => {
+        id = Number(id);
+        if (!(qty > 1e-12)) return;
+        totals.set(id, (totals.get(id) ?? 0) + qty);
+        if (!info.has(id)) info.set(id, infoOf(id, forcedCls));
+      };
+      if (scaled) {
+        for (const [id, q] of recipe.mats) add(id, runs * q * materialMultiplier);
+      } else {
+        for (const jobRuns of splitRuns(runs, maxRuns)) {
+          for (const [id, q] of recipe.mats) add(id, materialQuantity(jobRuns, q, materialMultiplier));
+        }
+      }
+      if (bpc) {
+        const copies = Math.max(1, Math.ceil(runs / bpc.runs - 1e-9));
+        for (const d of bpc.datacores) add(d.id, Number(d.qty) * copies, 'datacore');
+        if (bpc.decryptor != null) add(bpc.decryptor, bpc.attempts * copies, 'decryptor');
+      }
+      return [...totals].filter(([, qty]) => qty > 1e-12).map(([id, qty]) => ({ ...info.get(id), id, qty }));
+    };
+    return {
+      id: node.id, zh: node.zh || `#${node.id}`, en: node.en || `#${node.id}`, cls: node.cls || 'other',
+      method: recipe.k, expandable: true, k: recipe.k, tech: recipe.tech ?? null,
+      bp: recipe.bp ?? null, bpo: !!recipe.bpo,
+      out: recipe.out, materialMultiplier, maxRuns, bpc, inputIds: [...inputIds],
+      specKey: JSON.stringify([node.recipe, recipe.k, recipe.out, materialMultiplier, maxRuns, bpcKey]),
+      scaledIntermediate: batchMode === 'scaled',
+      runsFor: (qty, scaled = false) => (qty > 0 ? (scaled ? qty / recipe.out : Math.ceil(qty / recipe.out - 1e-9)) : 0),
+      inputsFor,
+    };
+  };
+  const seen = new Set();
+  const visit = (node) => {
+    if (!node || seen.has(node)) return;
+    seen.add(node);
+    const route = routeOf(node);
+    if (!route) return;
+    record(route);
+    // 终点路线下面的节点不属于本次要展开的物料（例如提炼用矿石、行星原料）。
+    if (route.expandable && !routes.get(route.id)?.conflict) for (const child of node.children ?? []) visit(child);
+  };
+  for (const root of roots ?? []) visit(root);
+  return routes;
+}
+
 /** 行星产物（一级～四级）与行星原料（P0）都属于行星材料，成品配方直接使用时按这些类别识别。 */
 const DIRECT_PI_CLASSES = [...PI_TIERS, 'pi0'];
 
@@ -803,6 +912,7 @@ export function calculate(input) {
   // ---- 汇总 -----------------------------------------------------------------------
   const root = tree.root;
   const taskList = collectTasks(tree.roots, nodes);
+  const materialRoutes = collectMaterialRoutes(tree.roots, nodes, { batchMode: S.batchMode, decryptors });
   const totals = { purchases: 0, refine: 0, fees: 0, bpc: 0, piTax: 0, credits: 0, excess: 0, jobSeconds: 0, jobs: 0 };
   /** 发明（T2 蓝图）的明细：每个需要发明的节点一条，供成本构成页列出数据核心/解码器等材料 */
   const invention = [];
@@ -1062,6 +1172,8 @@ export function calculate(input) {
     planetary: summarizePlanetary(tree.roots, nodes),
     /** 自制的中间产物（反应产物、制造的组件等），按“物品 + 配方”合并，含下游用途 */
     intermediates: summarizeIntermediates(tree.roots, nodes, buyUnit),
+    /** 当前方案选中的获取路线（物品 id → 路线），供按库存逐级抵扣物料缺口 */
+    materialRoutes,
     missing: [...missing].filter((id) => id != null && buyUnit(id) == null),
     settings: S,
     /** 供界面复用的估值函数，保证与计算口径一致 */

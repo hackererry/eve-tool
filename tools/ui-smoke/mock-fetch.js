@@ -75,14 +75,15 @@
     }
     if (route === 'GET /api/esi/snapshots') return answer(200, { snapshots: esiSnapshots });
     if (route === 'POST /api/esi/sync') {
+      if (window.__esiSyncGate) await window.__esiSyncGate;
       window.__esiSyncCalls++;
       // 每次同步行星快照的时间都变：前端据此把真实殖民地重新写进行星规划
       const snapshot = JSON.parse(JSON.stringify(mock.esi.snapshot));
       snapshot.sections.planets.at = new Date(Date.parse(snapshot.sections.planets.at) + window.__esiSyncCalls * 60_000).toISOString();
       esiSnapshots = [snapshot];
       const synced = { at: syncedAt, error: null, hasData: true };
-      esiStatus = { ...esiStatus, characters: [{ ...esiLinked, sections: { skills: synced, assets: synced, planets: synced } }, ...(mock.esi.extraLinked ?? [])] };
-      return answer(200, { results: [{ characterId: 90000001, ok: true, sections: { skills: { ok: true }, assets: { ok: true }, planets: { ok: true } } }], status: esiStatus });
+      esiStatus = { ...esiStatus, characters: [{ ...esiLinked, sections: { skills: synced, assets: synced, blueprints: synced, planets: synced } }, ...(mock.esi.extraLinked ?? [])] };
+      return answer(200, { results: [{ characterId: 90000001, ok: true, sections: { skills: { ok: true }, assets: { ok: true }, blueprints: { ok: true }, planets: { ok: true } } }], status: esiStatus });
     }
     if (route === 'GET /api/system-planets') {
       const systemId = Number(url.searchParams.get('system'));

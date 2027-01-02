@@ -50,8 +50,30 @@ export const INVENTORY_GROUPS = [
   { key: 'invention', label: '发明材料', classes: ['datacore', 'decryptor', 'relic'] },
   { key: 'gas', label: '气云', classes: ['gas'] },
   { key: 'component', label: '组件', classes: ['component'] },
+  { key: 'blueprint', label: '蓝图', classes: ['blueprint'] },
   { key: 'other', label: '其他材料', classes: [] },
 ];
+
+/** 全部库存按物品列出：数量从多到少，名称和类别来自类型资料。 */
+export function inventoryOverviewRows(totals, typeInfo) {
+  const lookup = (id) => (typeInfo instanceof Map ? typeInfo.get(id) : typeInfo?.[id]);
+  const rows = [];
+  for (const [typeId, qty] of totals ?? []) {
+    const amount = Number(qty);
+    if (!(amount > 0)) continue;
+    const info = lookup(typeId);
+    rows.push({
+      id: Number(typeId),
+      zh: info?.zh ?? '',
+      en: info?.en ?? `#${typeId}`,
+      cls: info?.cls ?? 'other',
+      qty: amount,
+      known: !!info,
+    });
+  }
+  rows.sort((a, b) => b.qty - a.qty || String(a.zh || a.en).localeCompare(String(b.zh || b.en), 'zh') || a.id - b.id);
+  return rows;
+}
 
 /** 把已排好序的库存对比行分到各材料类别；空类别不返回。 */
 export function groupInventoryRows(rows) {

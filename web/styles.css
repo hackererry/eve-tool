@@ -896,8 +896,21 @@ tfoot td { font-weight: 600; border-top: 1px solid var(--baseline); border-botto
 
 /* 角色与库存：可折叠区块与材料分类 */
 .esi-role-fold, .esi-inventory-group { border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px; display: grid; gap: 8px; min-width: 0; }
-.esi-role-fold > summary, .esi-inventory-group > summary { list-style-position: outside; }
+.esi-dialog summary.esi-fold-summary { list-style: none; }
+.esi-dialog summary.esi-fold-summary::-webkit-details-marker { display: none; }
 .esi-fold-summary { cursor: pointer; display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 10px; font-size: 13px; }
+.esi-fold-summary::before {
+  content: "";
+  width: 6px;
+  height: 6px;
+  flex: none;
+  align-self: center;
+  border-right: 1.5px solid var(--ink-2);
+  border-bottom: 1.5px solid var(--ink-2);
+  transform: rotate(-45deg);
+  transition: transform 0.15s;
+}
+details[open] > summary.esi-fold-summary::before { transform: rotate(45deg); }
 .esi-inventory-group { margin-bottom: 8px; }
 .esi-inventory-group .table-wrap { margin-top: 2px; }
 
@@ -909,3 +922,86 @@ tfoot td { font-weight: 600; border-top: 1px solid var(--baseline); border-botto
 .esi-owned-loc { color: var(--ink-2); }
 .esi-manual-list { display: grid; gap: 4px; }
 .esi-manual-char { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 13px; padding: 4px 0; border-top: 1px solid var(--border); }
+
+/* 物料缺口：手机端把表格改成按物品分组的卡片，避免横向滚动 */
+.material-needs .esi-inventory-bar { align-items: flex-start; }
+.material-needs .check { min-height: 36px; }
+
+@media (max-width: 640px) {
+  .material-needs .esi-inventory-bar { gap: 4px 12px; }
+  .material-needs .esi-inventory-bar > .muted { flex-basis: 100%; line-height: 1.45; }
+  .material-needs .esi-inventory-group { padding: 8px; gap: 6px; }
+  .material-needs .table-wrap { overflow: visible; border: 0; border-radius: 0; }
+  .material-needs table, .material-needs tbody { display: block; width: 100%; }
+  .material-needs thead { display: none; }
+  .material-needs tbody { display: grid; gap: 8px; }
+  .material-needs tbody tr:not(.esi-owned-detail-row) {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 6px 12px;
+    padding: 9px 10px;
+    border: 1px solid var(--border);
+    border-radius: 7px;
+    background: var(--page);
+  }
+  .material-needs tbody tr:not(.esi-owned-detail-row) > td {
+    display: flex;
+    justify-content: space-between;
+    align-items: baseline;
+    gap: 8px;
+    min-width: 0;
+    padding: 0;
+    border: 0;
+    text-align: right;
+  }
+  .material-needs tbody tr:not(.esi-owned-detail-row) > td::before {
+    content: attr(data-label);
+    flex: none;
+    color: var(--ink-2);
+    font-size: 11px;
+    text-align: left;
+  }
+  .material-needs tbody tr:not(.esi-owned-detail-row) > td.material-name {
+    grid-column: 1 / -1;
+    display: block;
+    padding-bottom: 5px;
+    border-bottom: 1px solid var(--grid);
+    text-align: left;
+    overflow-wrap: anywhere;
+  }
+  .material-needs tbody tr:not(.esi-owned-detail-row) > td.material-name::before { content: none; }
+  .material-needs .material-name .en { display: block; margin-left: 0; font-size: 11px; }
+  .material-needs tbody tr.esi-owned-detail-row { display: block; }
+  .material-needs tbody tr.esi-owned-detail-row > td { display: block; padding: 8px; border: 0; text-align: left; }
+  .material-needs .esi-owned-detail-row > td::before { content: none; }
+  .material-needs .esi-owned-link { min-height: 24px; }
+}
+
+/* 角色与库存：全部库存搜索、蓝图原图核对 */
+.esi-inventory-search { flex: 1 1 260px; min-width: 0; height: 32px; padding: 0 10px; border: 1px solid var(--border); border-radius: 6px; background: var(--page); }
+.esi-blueprint-groups { display: grid; }
+.esi-blueprint-list { display: grid; gap: 0; }
+.esi-bp-note { font-size: 11px; line-height: 1.45; }
+.esi-blueprint-item { padding: 8px 0; border-top: 1px solid var(--grid); display: grid; gap: 6px; }
+.esi-blueprint-item:first-child { border-top: 0; padding-top: 2px; }
+.esi-blueprint-item:last-child { padding-bottom: 2px; }
+.esi-blueprint-head { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 4px 10px; }
+.esi-bp-title { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 7px; min-width: 0; }
+.esi-bp-kind { padding: 0 6px; border: 1px solid var(--border); border-radius: 999px; font-size: 11px; line-height: 18px; white-space: nowrap; }
+.esi-bp-kind.is-original { color: var(--accent-strong); border-color: rgba(51, 140, 237, 0.45); background: var(--series-soft); }
+.esi-bp-kind.is-copy { color: var(--ink-2); background: var(--surface-active); }
+.esi-bp-count { display: block; margin-top: 2px; color: var(--ink-2); font-size: 11px; }
+.esi-bp-status { font-size: 12px; white-space: nowrap; }
+.esi-bp-status.is-owned { color: var(--text-good); }
+.esi-bp-status.is-missing { color: var(--warning); }
+.esi-bp-status.is-unsynced { color: var(--ink-2); }
+.esi-bp-owners { display: grid; gap: 4px; }
+.esi-bp-owner { display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: baseline; gap: 2px 10px; font-size: 13px; }
+.esi-bp-locations { display: grid; gap: 2px; min-width: 0; }
+.esi-bp-location { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 8px; min-width: 0; }
+.esi-bp-loc-name { color: var(--ink-2); overflow-wrap: anywhere; }
+.esi-bp-variant { color: var(--ink-2); font-size: 12px; white-space: nowrap; }
+
+@media (max-width: 720px) {
+  .esi-inventory-search { flex-basis: 100%; height: 38px; font-size: 16px; }
+}

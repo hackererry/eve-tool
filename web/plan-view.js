@@ -70,7 +70,8 @@ export function renderPlanBar(container, state, actions) {
     );
   }
 
-  container.replaceChildren(
+  // 注意 replaceChildren 会把 null 渲染成文字，先过滤掉
+  container.replaceChildren(...[
     h(
       'div',
       { class: 'plan-head' },
@@ -96,7 +97,7 @@ export function renderPlanBar(container, state, actions) {
       fileInput,
     ),
     historyBlock(state, actions),
-  );
+  ].filter(Boolean));
 }
 
 /** 工作区历史快照面板。每份快照可以整体恢复，也可以把其中某个方案恢复成一个新方案。 */

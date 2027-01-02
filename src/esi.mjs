@@ -143,7 +143,7 @@ export class EsiService {
     return {
       characterId: id,
       name: token?.name ?? raw?.name ?? '',
-      sections: { skills: null, assets: null, planets: null, ...(raw?.sections ?? {}) },
+      sections: { skills: null, assets: null, blueprints: null, planets: null, ...(raw?.sections ?? {}) },
     };
   }
 
@@ -425,6 +425,59 @@ export class EsiService {
     return { totals, pages, items, holdings };
   }
 
+  /** 角色拥有的蓝图：只保留原图及位置，供方案所需蓝图原图核对（副本数量仅作摘要）。 */
+  async fetchBlueprints(characterId, accessToken, holdings = []) {
+    const originals = [];
+    const locations = new Map();
+    for (const holding of holdings ?? []) {
+      if (holding?.locationId && holding.location) locations.set(Number(holding.locationId), String(holding.location));
+    }
+    const locationOf = async (locationId) => {
+      if (!locationId) return '未知位置';
+      if (locations.has(locationId)) return locations.get(locationId);
+      const system = this.sde.systemById.get(locationId);
+      let label;
+      if (system) label = system[2] || system[1];
+      else if (locationId >= 60_000_000 && locationId < 64_000_000) label = await this.stationName(locationId);
+      else if (locationId >= 1_000_000_000_000) label = await this.structureName(locationId, accessToken);
+      else label = `位置 #${locationId}`;
+      locations.set(locationId, label);
+      return label;
+    };
+    const copies = [];
+    let pages = 1;
+    let page = 1;
+    do {
+      const result = await this.request(`${ESI}/characters/${characterId}/blueprints/?page=${page}`, { token: accessToken });
+      if (!Array.isArray(result.data)) throw new Error('蓝图数据格式不正确');
+      pages = Math.min(200, result.pages);
+      for (const bp of result.data) {
+        const typeId = Number(bp?.type_id);
+        if (!Number.isSafeInteger(typeId) || typeId <= 0) continue;
+        const runs = Number(bp?.runs);
+        const quantity = Number(bp?.quantity);
+        const locationId = Number(bp?.location_id) || null;
+        const entry = {
+          typeId,
+          itemId: Number(bp?.item_id) || null,
+          locationId,
+          location: await locationOf(locationId),
+          locationFlag: String(bp?.location_flag ?? ''),
+          materialEfficiency: Math.max(0, Number(bp?.material_efficiency) || 0),
+          timeEfficiency: Math.max(0, Number(bp?.time_efficiency) || 0),
+        };
+        // ESI：quantity -1 是原图，-2 是拷贝图，正数是未研究过的原图堆叠；runs 只有原图是 -1，拷贝图为剩余 run 数
+        const isOriginal = runs === -1 && quantity !== -2;
+        if (isOriginal) originals.push(entry);
+        else copies.push({ ...entry, runs: Math.max(0, runs) });
+      }
+      page++;
+    } while (page <= pages);
+    originals.sort((a, b) => a.typeId - b.typeId || b.materialEfficiency - a.materialEfficiency || b.timeEfficiency - a.timeEfficiency);
+    copies.sort((a, b) => a.typeId - b.typeId || b.materialEfficiency - a.materialEfficiency || b.timeEfficiency - a.timeEfficiency || b.runs - a.runs);
+    return { format: 2, originals, copies, copyCount: copies.length, pages };
+  }
+
   colonyFromDetail(entry, detail) {
     const pins = Array.isArray(detail?.pins) ? detail.pins : [];
     const products = new Map();
@@ -525,7 +578,7 @@ export class EsiService {
     }
   }
 
-  /** 手动同步一个角色：技能、资产、行星各自保存，某一部分失败不影响其它部分。 */
+  /** 手动同步一个角色：技能、资产、蓝图、行星各自保存，某一部分失败不影响其它部分。 */
   async syncCharacter(characterId) {
     const id = Number(characterId);
     const record = this.tokens[id];
@@ -553,6 +606,7 @@ export class EsiService {
     };
     await run('skills', '技能', () => this.fetchSkills(id, accessToken));
     await run('assets', '资产', () => this.fetchAssets(id, accessToken));
+    await run('blueprints', '蓝图', () => this.fetchBlueprints(id, accessToken, snapshot.sections.assets?.data?.holdings ?? []));
     await run('planets', '行星', () => this.fetchPlanets(id, accessToken));
     this.saveSnapshot(snapshot);
     this.saveTokens();

@@ -96,6 +96,15 @@ test('手动同步：刷新过期令牌、分页合并资产、推导殖民地�
       ], 200, { 'x-pages': '2' });
       return response([{ type_id: 34, quantity: 50, location_id: 60003760, location_type: 'station', item_id: 3 }, { type_id: 36, quantity: 1, location_id: 1034736246072, location_type: 'other', item_id: 4 }], 200, { 'x-pages': '2' });
     }
+    if (url.includes('/characters/90000001/blueprints')) {
+      if (url.includes('page=1')) return response([
+        { type_id: 691, item_id: 10, location_id: 60003760, location_flag: 'Hangar', material_efficiency: 10, time_efficiency: 20, runs: -1, quantity: -1 },
+        { type_id: 691, item_id: 11, location_id: 60003760, location_flag: 'Hangar', material_efficiency: 0, time_efficiency: 0, runs: 10, quantity: -2 },
+      ], 200, { 'x-pages': '2' });
+      return response([
+        { type_id: 692, item_id: 12, location_id: 60003760, location_flag: 'Hangar', material_efficiency: 2, time_efficiency: 4, runs: -1, quantity: -1 },
+      ], 200, { 'x-pages': '2' });
+    }
     if (url.endsWith('/characters/90000001/planets/')) return response([
       { planet_id: 40000001, solar_system_id: systems[0], upgrade_level: 4, num_pins: 2, last_update: '2027-01-01T00:00:00Z' },
       { planet_id: 40000002, solar_system_id: systems[1], upgrade_level: 3, num_pins: 1, last_update: '2027-01-01T00:00:00Z' },
@@ -146,6 +155,14 @@ test('手动同步：刷新过期令牌、分页合并资产、推导殖民地�
       [36, '测试建筑', 1],
     ],
   );
+  assert.deepEqual(
+    snapshot.sections.blueprints.data.originals.map((bp) => [bp.typeId, bp.materialEfficiency, bp.timeEfficiency]),
+    [[691, 10, 20], [692, 2, 4]],
+  );
+  assert.equal(snapshot.sections.blueprints.data.format, 2);
+  assert.equal(snapshot.sections.blueprints.data.copyCount, 1);
+  assert.deepEqual(snapshot.sections.blueprints.data.copies.map((bp) => [bp.typeId, bp.runs, bp.location]), [[691, 10, '吉他 IV - 海军集会所']]);
+  assert.equal(snapshot.sections.blueprints.data.originals[0].location, '吉他 IV - 海军集会所');
   const colonies = snapshot.sections.planets.data.colonies;
   assert.equal(colonies.length, 2);
   assert.equal(colonies[0].solarSystemId, systems[0]);

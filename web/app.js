@@ -8,6 +8,7 @@ import { initTooltip, renderCost, renderIntermediates, renderPlanetary, renderRa
 import { renderPlan, renderPlanBar, renderProductPicker } from './plan-view.js';
 import { renderHotPanel, setHotNotice, syncHotAdded } from './hot-view.js';
 import { renderEsi } from './esi-view.js';
+import { renderMaterialNeeds } from './material-needs-view.js';
 import {
   PLANS_KEY,
   activePlan,
@@ -75,8 +76,10 @@ const state = {
   /** 已取到的相邻星系（星门直达）：星系 id -> { status, systems, error } */
   neighborsBySystem: new Map(),
   /** ESI 已关联角色的本地快照与授权状态（只读；手动同步才更新） */
-  esi: { open: false, status: null, snapshots: new Map(), loaded: false, loading: false, error: null, syncing: false, linkedOpen: true, manualOpen: true, groupOpen: {}, ownedDetailId: null },
+  esi: { open: false, status: null, snapshots: new Map(), loaded: false, loading: false, error: null, syncingAll: false, syncingIds: new Set(), linkedOpen: true, manualOpen: true, groupOpen: {}, ownedDetailId: null, typeInfo: new Map(), typeLoading: false, typeFailed: new Set(), inventoryQuery: '', inventoryGroupOpen: {}, blueprintGroupOpen: {} },
   inventoryOnlyMissing: true,
+  materialsOnlyMissing: false,
+  materialsOwnedDetailId: null,
   /** 行星产物页「一级产物星球总数」；有值时按各一级产物占一级产物需求总量的比例分配星球数 */
   planetaryP1Planets: null,
   tab: 'tree',
@@ -1043,7 +1046,12 @@ function mergeEsiLinkedIdentities() {
 }
 
 async function loadEsiOverview({ applyIds = null } = {}) {
-  if (esiOverviewPromise) return esiOverviewPromise;
+  if (esiOverviewPromise) {
+    await esiOverviewPromise;
+    // 几个角色同时同步时，先完成的快照刷新可能早于后完成角色的写入：等它结束后再取一次。
+    if (applyIds) return loadEsiOverview({ applyIds });
+    return;
+  }
   state.esi.loading = true;
   esiOverviewPromise = (async () => {
     try {
@@ -1060,6 +1068,7 @@ async function loadEsiOverview({ applyIds = null } = {}) {
       state.esi.loading = false;
       esiOverviewPromise = null;
       renderEsiPanelSection();
+      if (state.tab === 'materials') renderPane();
     }
   })();
   return esiOverviewPromise;
@@ -1103,7 +1112,33 @@ function deleteGlobalCharacter(characterId) {
   saveSettings();
   toast(`已删除全局角色“${char.name}”`);
   renderEsiPanelSection();
-  if (state.tab === 'schedule' || state.tab === 'planetary') renderPane();
+  if (state.tab === 'schedule' || state.tab === 'planetary' || state.tab === 'materials') renderPane();
+}
+
+/** 读取全部角色库存里出现的物品名称与类别；类型资料来自本地 SDE，只在本页缓存。 */
+function ensureInventoryTypeInfo() {
+  if (state.esi.typeLoading) return;
+  const ids = new Set();
+  for (const snapshot of state.esi.snapshots.values()) {
+    for (const id of Object.keys(snapshot?.sections?.assets?.data?.totals ?? {})) ids.add(Number(id));
+  }
+  const missing = [...ids].filter((id) => !state.esi.typeInfo.has(id) && !state.esi.typeFailed.has(id));
+  if (!missing.length) return;
+  state.esi.typeLoading = true;
+  Promise.all(chunk(missing, 1000).map((part) => api(`/api/types?ids=${part.join(',')}`)))
+    .then((parts) => {
+      for (const part of parts) {
+        for (const [id, info] of Object.entries(part ?? {})) state.esi.typeInfo.set(Number(id), info);
+      }
+      for (const id of missing) if (!state.esi.typeInfo.has(id)) state.esi.typeFailed.add(id);
+    })
+    .catch(() => {
+      for (const id of missing) state.esi.typeFailed.add(id);
+    })
+    .finally(() => {
+      state.esi.typeLoading = false;
+      if (state.esi.open) renderEsiPanelSection();
+    });
 }
 
 function renderEsiPanelSection() {
@@ -1114,6 +1149,7 @@ function renderEsiPanelSection() {
     el.replaceChildren();
     return;
   }
+  ensureInventoryTypeInfo();
   // 重绘面板时保留遮罩层和对话框自身的滚动位置，避免点击展开明细后跳回顶部
   const oldDialog = el.querySelector('.esi-dialog');
   const oldDialogScroll = oldDialog?.scrollTop ?? 0;
@@ -1139,11 +1175,24 @@ function renderEsiPanelSection() {
       setInventoryGroupOpen: (key, open) => {
         state.esi.groupOpen = { ...state.esi.groupOpen, [key]: !!open };
       },
+      setOverviewGroupOpen: (key, open) => {
+        state.esi.inventoryGroupOpen = { ...state.esi.inventoryGroupOpen, [key]: !!open };
+      },
+      setInventoryQuery: (value) => {
+        state.esi.inventoryQuery = String(value ?? '');
+        renderEsiPanelSection();
+        const input = $('esi-inventory-search');
+        if (input) {
+          input.focus();
+          input.setSelectionRange(input.value.length, input.value.length);
+        }
+      },
       deleteGlobalCharacter,
       toggleOwnedDetail: (typeId) => {
         state.esi.ownedDetailId = state.esi.ownedDetailId === typeId ? null : typeId;
         renderEsiPanelSection();
       },
+      setBlueprintGroupOpen: (key, open) => { state.esi.blueprintGroupOpen = { ...state.esi.blueprintGroupOpen, [key]: !!open }; },
     },
   });
   const newDialog = el.querySelector('.esi-dialog');
@@ -1164,8 +1213,19 @@ function closeEsiPanel() {
 }
 
 async function syncEsi(characterIds = null) {
-  if (state.esi.syncing) return;
-  state.esi.syncing = true;
+  const all = !Array.isArray(characterIds);
+  let ids = [];
+  if (all) {
+    // 全部同步只允许一个；单个角色同步进行中时也不重复发起全部同步。
+    if (state.esi.syncingAll || state.esi.syncingIds.size) return;
+    state.esi.syncingAll = true;
+  } else {
+    if (state.esi.syncingAll) return;
+    ids = [...new Set(characterIds.map(Number))].filter((id) => !state.esi.syncingIds.has(id));
+    if (!ids.length) return;
+    for (const id of ids) state.esi.syncingIds.add(id);
+    characterIds = ids;
+  }
   renderEsiPanelSection();
   try {
     const data = await api('/api/esi/sync', { method: 'POST', body: { characterIds: characterIds ?? undefined } });
@@ -1177,7 +1237,8 @@ async function syncEsi(characterIds = null) {
   } catch (err) {
     toast(`手动同步失败：${err.message}`, { error: true });
   } finally {
-    state.esi.syncing = false;
+    if (all) state.esi.syncingAll = false;
+    else for (const id of ids) state.esi.syncingIds.delete(id);
     renderEsiPanelSection();
   }
 }
@@ -1234,7 +1295,17 @@ function renderPane() {
     });
   } else if (state.tab === 'raw') renderRaw($('pane-raw'), result);
   else if (state.tab === 'intermediates') renderIntermediates($('pane-intermediates'), result);
-  else if (state.tab === 'planetary') {
+  else if (state.tab === 'materials') {
+    const linkedIds = new Set(state.characters.filter((char) => char.esiId).map((char) => Number(char.esiId)));
+    const snapshots = [...state.esi.snapshots.values()].filter((snapshot) => linkedIds.has(Number(snapshot.characterId)));
+    renderMaterialNeeds($('pane-materials'), {
+      result, snapshots, state,
+      actions: {
+        setOnlyMissing: (value) => { state.materialsOnlyMissing = !!value; renderPane(); },
+        toggleOwned: (typeId) => { state.materialsOwnedDetailId = state.materialsOwnedDetailId === typeId ? null : typeId; renderPane(); },
+      },
+    });
+  } else if (state.tab === 'planetary') {
     ensurePlanetarySelection();
     ensurePlanetaryCatalog();
     ensurePlanetSystemsForPlan();
@@ -1669,7 +1740,7 @@ async function addSurplusProduct(item) {
 }
 
 // ---- 标签页与地址栏 -----------------------------------------------------------------
-const TAB_NAMES = ['tree', 'raw', 'intermediates', 'planetary', 'refine', 'cost', 'schedule'];
+const TAB_NAMES = ['tree', 'raw', 'intermediates', 'materials', 'planetary', 'refine', 'cost', 'schedule'];
 const MODES = ['buy', 'make', 'auto'];
 
 function showTab(name) {
