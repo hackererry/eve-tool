@@ -117,9 +117,18 @@ function buildSnapshot() {
           sections: {
             skills: { at: '2027-01-01T00:00:00.000Z', data: { levels: { 3380: 5, 3387: 4, 2495: 3 }, names: { 3380: { en: 'Industry', zh: '工业理论' }, 3387: { en: 'Mass Production', zh: '批量生产学' }, 2495: { en: 'Interplanetary Consolidation', zh: '行星统筹管理学' } } }, error: null },
             assets: { at: '2027-01-01T00:00:00.000Z', data: { totals: { 20419: 1 }, pages: 1, items: 1, holdings: [{ typeId: 20419, locationId: 60003760, location: '吉他 IV - 海军集会所', qty: 1 }] }, error: null },
+            // 殖民地带设施明细和采集程序：Jita I 有 2 座水工厂、采集充足（6 个头每周期 2000，一天的程序）；Perim I 有 1 座核能燃料工厂
             planets: { at: '2027-01-01T00:00:00.000Z', data: { colonies: [
-              { planetId: 40000101, solarSystemId: HUB_SYSTEM, system: { id: HUB_SYSTEM, en: 'Jita', zh: '吉他', security: 0.95 }, upgradeLevel: 4, lastUpdate: '2027-01-01T00:00:00Z', numPins: 2, products: [{ id: 3645, tier: 'pi1' }], selectedProductId: 3645, selectedTier: 'pi1', extractedProducts: [{ id: 2268, en: 'Aqueous Liquids', zh: '水基液体' }] },
-              { planetId: 40000201, solarSystemId: 30000144, system: { id: 30000144, en: 'Perimeter', zh: '佩里', security: 1.0 }, upgradeLevel: 3, lastUpdate: '2027-01-01T00:00:00Z', numPins: 1, products: [{ id: 44, tier: 'pi2' }], selectedProductId: 44, selectedTier: 'pi2', extractedProducts: [] },
+              {
+                planetId: 40000101, solarSystemId: HUB_SYSTEM, system: { id: HUB_SYSTEM, en: 'Jita', zh: '吉他', security: 0.95 }, upgradeLevel: 4, lastUpdate: '2027-01-01T00:00:00Z', numPins: 2,
+                products: [{ id: 3645, tier: 'pi1' }], factories: [{ id: 3645, tier: 'pi1', count: 2 }], selectedProductId: 3645, selectedTier: 'pi1',
+                extractedProducts: [{ id: 2268, en: 'Aqueous Liquids', zh: '水基液体' }],
+                extractors: [{ id: 2268, en: 'Aqueous Liquids', zh: '水基液体', heads: 6, qtyPerCycle: 2000, cycleTimeSec: 900, installedTime: '2026-12-31T00:00:00Z', expiryTime: '2027-01-01T00:00:00Z' }],
+              },
+              {
+                planetId: 40000201, solarSystemId: 30000144, system: { id: 30000144, en: 'Perimeter', zh: '佩里', security: 1.0 }, upgradeLevel: 3, lastUpdate: '2027-01-01T00:00:00Z', numPins: 1,
+                products: [{ id: 44, tier: 'pi2' }], factories: [{ id: 44, tier: 'pi2', count: 1 }], selectedProductId: 44, selectedTier: 'pi2', extractedProducts: [], extractors: [],
+              },
             ] }, error: null },
           },
         },

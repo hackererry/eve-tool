@@ -20,19 +20,37 @@ export function normalizeSystem(system) {
   };
 }
 
+const isList = (value) => (Array.isArray(value) ? value : []);
+
 function normalizeColony(colony) {
   if (!colony || typeof colony !== 'object') return null;
-  const products = Array.isArray(colony.products)
-    ? colony.products.filter((p) => p && intOrNull(p.id) && PRODUCT_TIERS.includes(p.tier)).map((p) => ({ id: Number(p.id), tier: p.tier }))
-    : [];
-  const extractedProducts = Array.isArray(colony.extractedProducts)
-    ? colony.extractedProducts.filter((p) => p && intOrNull(p.id)).map((p) => ({ id: Number(p.id), zh: String(p.zh ?? ''), en: String(p.en ?? '') }))
-    : [];
+  const products = isList(colony.products)
+    .filter((p) => p && intOrNull(p.id) && PRODUCT_TIERS.includes(p.tier)).map((p) => ({ id: Number(p.id), tier: p.tier }));
+  const extractedProducts = isList(colony.extractedProducts)
+    .filter((p) => p && intOrNull(p.id)).map((p) => ({ id: Number(p.id), zh: String(p.zh ?? ''), en: String(p.en ?? '') }));
+  // 游戏里每种产物的工厂数量、采集器上的采集程序：旧快照没有这两项（null），估产量时退回按每种产物 1 座工厂算
+  const factories = Array.isArray(colony.factories)
+    ? colony.factories.filter((f) => f && intOrNull(f.id) && PRODUCT_TIERS.includes(f.tier) && intOrNull(f.count)).map((f) => ({ id: Number(f.id), tier: f.tier, count: intOrNull(f.count) }))
+    : null;
+  const extractors = Array.isArray(colony.extractors)
+    ? colony.extractors.filter((e) => e && intOrNull(e.id)).map((e) => ({
+        id: Number(e.id),
+        zh: String(e.zh ?? ''),
+        en: String(e.en ?? ''),
+        heads: Math.max(0, Math.round(Number(e.heads) || 0)),
+        qtyPerCycle: Math.max(0, Number(e.qtyPerCycle) || 0),
+        cycleTimeSec: Math.max(0, Number(e.cycleTimeSec) || 0),
+        installedTime: e.installedTime ? String(e.installedTime) : null,
+        expiryTime: e.expiryTime ? String(e.expiryTime) : null,
+      }))
+    : null;
   return {
     upgradeLevel: Math.max(0, Math.round(Number(colony.upgradeLevel) || 0)),
     lastUpdate: colony.lastUpdate ? String(colony.lastUpdate) : null,
     products,
     extractedProducts,
+    factories,
+    extractors,
   };
 }
 
@@ -59,6 +77,17 @@ const TIER_RANK = { pi4: 0, pi3: 1, pi2: 2, pi1: 3 };
  */
 export function isInGameColonySlot(char, slot) {
   return !!char?.esiId && !!slot?.colony;
+}
+
+/** 殖民地里每种产物的工厂数量：有同步到的设施明细就用它；旧快照没有时按每种产物 1 座估（assumed）。 */
+export function colonyFactories(colony) {
+  const known = isList(colony?.factories)
+    .filter((f) => intOrNull(f.id) && (Number(f.count) || 0) > 0)
+    .map((f) => ({ id: Number(f.id), tier: PRODUCT_TIERS.includes(f.tier) ? f.tier : null, count: Number(f.count), assumed: false }));
+  if (known.length) return known;
+  return (colony?.products ?? [])
+    .filter((p) => intOrNull(p.id))
+    .map((p) => ({ id: Number(p.id), tier: p.tier, count: 1, assumed: true }));
 }
 
 /**
@@ -89,12 +118,8 @@ export function slotsFromColonies(colonies, previous = []) {
       planetId: colony.planetId,
       tier: colony.selectedTier || 'pi1',
       productId: colony.selectedProductId || null,
-      colony: {
-        upgradeLevel: colony.upgradeLevel,
-        lastUpdate: colony.lastUpdate,
-        products: colony.products,
-        extractedProducts: colony.extractedProducts,
-      },
+      // 与保存时同一形状：产物、采集物、工厂数量、采集程序
+      colony: normalizeColony(colony),
     };
   });
 }

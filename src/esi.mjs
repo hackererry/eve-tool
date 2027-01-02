@@ -428,18 +428,46 @@ export class EsiService {
   colonyFromDetail(entry, detail) {
     const pins = Array.isArray(detail?.pins) ? detail.pins : [];
     const products = new Map();
+    const factoryCount = new Map(); // 产物 id -> 游戏里跑这个配方的工厂数量
     const extracted = new Set();
+    const extractors = []; // 采集器上安装的采集程序
+    const positiveId = (value) => {
+      const n = Number(value);
+      return Number.isSafeInteger(n) && n > 0 ? n : null;
+    };
     for (const pin of pins) {
-      const extractor = Number(pin?.extractor_product_type_id);
-      if (Number.isSafeInteger(extractor) && extractor > 0) extracted.add(extractor);
-      let productId = null;
-      if (Number.isSafeInteger(Number(pin?.schematic_id)) && Number(pin.schematic_id) > 0) productId = this.sde.planetaryProductOfSchematic(pin.schematic_id);
-      if (!productId) productId = Number(pin?.product_type_id) || null;
+      // 采集器当前安装的程序在 extractor_detail 里（产物、每头每周期数量、周期、采集头）
+      const program = pin?.extractor_detail && typeof pin.extractor_detail === 'object' ? pin.extractor_detail : null;
+      const extractedId = positiveId(program?.product_type_id) ?? positiveId(pin?.extractor_product_type_id);
+      if (extractedId) extracted.add(extractedId);
+      if (extractedId && program) {
+        const type = this.sde.type(extractedId);
+        const cycle = Number(program.cycle_time);
+        extractors.push({
+          id: extractedId,
+          zh: type?.[1] ?? '',
+          en: type?.[0] ?? '',
+          heads: Array.isArray(program.heads) ? program.heads.length : Array.isArray(pin?.heads) ? pin.heads.length : 0,
+          qtyPerCycle: Number(program.qty_per_cycle) || 0,
+          // 接口文档没写周期单位：游戏里一个周期至少 5 分钟，小于 60 的值只能是分钟
+          cycleTimeSec: Number.isFinite(cycle) && cycle > 0 ? (cycle < 60 ? cycle * 60 : cycle) : 0,
+          installedTime: pin?.installed_time ? String(pin.installed_time) : null,
+          expiryTime: pin?.expiry_time ? String(pin.expiry_time) : null,
+        });
+      }
+      const schematicId = positiveId(pin?.schematic_id);
+      let productId = schematicId ? this.sde.planetaryProductOfSchematic(schematicId) : null;
+      if (!productId) productId = positiveId(pin?.product_type_id);
       if (!productId) continue;
       const tier = this.sde.type(productId)?.[9];
-      if (PI_TIERS.includes(tier)) products.set(productId, tier);
+      if (!PI_TIERS.includes(tier)) continue;
+      products.set(productId, tier);
+      if (schematicId) factoryCount.set(productId, (factoryCount.get(productId) ?? 0) + 1);
     }
     const sorted = [...products].map(([id, tier]) => ({ id, tier })).sort((a, b) => PI_TIERS.indexOf(a.tier) - PI_TIERS.indexOf(b.tier) || a.id - b.id);
+    const factories = [...factoryCount]
+      .map(([id, count]) => ({ id, tier: products.get(id), count }))
+      .sort((a, b) => PI_TIERS.indexOf(a.tier) - PI_TIERS.indexOf(b.tier) || a.id - b.id);
     const selected = sorted[0] ?? null;
     const system = this.sde.systemById.get(Number(entry.solar_system_id));
     return {
@@ -450,6 +478,9 @@ export class EsiService {
       lastUpdate: entry.last_update ?? null,
       numPins: Number(entry.num_pins) || pins.length,
       products: sorted,
+      // 游戏里每种产物的工厂数量，以及采集器上的采集程序：估产量用
+      factories,
+      extractors,
       selectedProductId: selected?.id ?? null,
       selectedTier: selected?.tier ?? null,
       extractedProducts: [...extracted].map((id) => {

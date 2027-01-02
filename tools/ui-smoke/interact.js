@@ -938,6 +938,61 @@
     cardOf('ESI角色').querySelector('.planetary-fold').click();
     await sleep(250);
     check('ESI 角色卡片重新展开后只读殖民地和空槽位都在', cardOf('ESI角色').querySelectorAll('.planetary-slot').length === 4 && cardOf('ESI角色').querySelectorAll('.planetary-slot-colony').length === 2 && cardOf('ESI角色').querySelector('.planetary-card-body').hidden === false, '');
+
+    // 按当前规划估算生产时间：全流程自制时需求才落到行星产物上，再和规划里的星球对起来
+    const modeButton = (label) => [...document.querySelectorAll('#settings .segmented button')].find((b) => text(b) === label);
+    const forecastResult = () => document.querySelector('#pane-planetary .planetary-forecast-result');
+    const forecastRow = (name) => [...document.querySelectorAll('#pane-planetary .planetary-forecast-group tbody tr')].find((tr) => text(tr.querySelector('.zh')) === name);
+    const cellsOf = (row) => (row ? [...row.children].map(text).join(' | ') : '没有这一行');
+    check('中间产物按购买时没有自产行星产物，不显示估算区', !forecastResult(), text(forecastResult()));
+    modeButton('全流程自制').click();
+    await sleep(900);
+    const resultText = text(forecastResult());
+    check(
+      '全流程自制后出现估算区：产不出来的产物被指出来，并给出外购后的总时长',
+      /^有 15 种产物无法按当前规划自产，其中 [^。]+ 没有星球在生产。把这些外购后，其余产物 20 分钟做完，\d+月\d+日 \d\d:\d\d 完成$/.test(resultText) && document.querySelectorAll('#pane-planetary .planetary-forecast-group tbody tr').length === 16,
+      resultText,
+    );
+    const waterRow = forecastRow('水');
+    check(
+      '水由 Jita I 的 2 座工厂生产（合并成一条产线，每小时 80）：需求 26.8，一个周期内按比例折算，约 20 分钟做完',
+      !!waterRow && text(waterRow.children[1]) === '26.8' && /1 颗星球 · 共 2 座工厂/.test(text(waterRow.children[2])) && text(waterRow.children[3]) === '80 / 小时' && /^20 分钟/.test(text(waterRow.children[5])) && text(waterRow.children[6]) === '',
+      cellsOf(waterRow),
+    );
+    const planetList = waterRow.querySelector('.planetary-forecast-planets');
+    check('“安排的星球”可以展开看每颗星球的产能', /ESI角色 · Jita I（温和行星）：2 座 · 80 \/ 小时$/.test(text(planetList)), text(planetList));
+    const uraniumRow = forecastRow('核能燃料');
+    check(
+      '有星球但缺下级产物的二级产物标为无法自产，并说明缺什么',
+      !!uraniumRow && /1 颗星球 · 共 1 座工厂/.test(text(uraniumRow.children[2])) && text(uraniumRow.children[3]) === '5 / 小时' && text(uraniumRow.children[5]) === '无法自产外购所缺后 立即' && text(uraniumRow.children[6]) === '缺少：稀有金属（没有星球生产）、有毒金属（没有星球生产）',
+      cellsOf(uraniumRow),
+    );
+    check('没有星球生产的产物在估算区下面单独提示', /^机器人技术、制导系统、机械元件、消费级电器、水冷CPU、传信器、冷却剂、反应金属、手性结构、稀有金属、有毒金属、等离子体团、电解物、氧 在清单里要自产，但规划里没有星球在生产。/.test(text(document.querySelector('#pane-planetary .planetary-forecast-notes .planetary-warning'))), text(document.querySelector('#pane-planetary .planetary-forecast-notes .planetary-warning')));
+    const slotRates = [...cardOf('ESI角色').querySelectorAll('.planetary-slot-rate')].map(text);
+    check('规划卡片的槽位下显示估算产量和需求', slotRates.length === 2 && slotRates[0] === '水：约 80 / 小时 · 需求 26.8' && slotRates[1] === '核能燃料：约 5 / 小时 · 需求 0.00683', slotRates.join(' | '));
+    const adviceHead = [...document.querySelectorAll('#pane-planetary h2')].find((heading) => text(heading) === '合理安排与当前规划的差异');
+    const adviceResult = adviceHead?.closest('.pane-head')?.nextElementSibling;
+    check(
+      '全流程自制后出现“合理安排与当前规划的差异”：给出调整结论和折叠对照表',
+      !!adviceHead && /照此调整后|和现在一致/.test(text(adviceResult)) && !!document.querySelector('#pane-planetary .planetary-advice-tables summary') && /^对照表：/.test(text(document.querySelector('#pane-planetary .planetary-advice-tables summary'))),
+      text(adviceResult),
+    );
+
+    // 把 ESI 角色移出规划：它的星球不再计入，估算区提示可以全部加入
+    [...cardOf('ESI角色').querySelectorAll('button')].find((b) => text(b) === '移出行星规划').click();
+    await sleep(400);
+    const addAll = () => [...document.querySelectorAll('#pane-planetary .planetary-forecast-uncounted button')].find((b) => text(b) === '全部加入行星规划');
+    check(
+      '有已安排星球的角色被移出规划后不再计入，并提示可以全部加入',
+      !cardOf('ESI角色') && !!addAll() && text(document.querySelector('#pane-planetary .planetary-forecast-uncounted')).startsWith('1 个角色（ESI角色）有已安排的星球但不在行星规划里，没有计入。') && text(forecastRow('水').children[2]) === '没有安排' && text(forecastRow('水').children[3]) === '—',
+      text(document.querySelector('#pane-planetary .planetary-forecast-uncounted')),
+    );
+    addAll().click();
+    await sleep(600);
+    check('“全部加入行星规划”把角色加回来，估算重新计入它的星球', !!cardOf('ESI角色') && !document.querySelector('#pane-planetary .planetary-forecast-uncounted') && text(forecastRow('水').children[3]) === '80 / 小时', cellsOf(forecastRow('水')));
+    modeButton('购买中间品').click();
+    await sleep(800);
+    check('改回购买中间品后估算区和安排建议都消失', !forecastResult() && !text($('pane-planetary')).includes('合理安排与当前规划的差异') && [...(cardOf('ESI角色')?.querySelectorAll('.planetary-slot-rate') ?? [])].every((el) => /不在自产需求里/.test(text(el))), [...(cardOf('ESI角色')?.querySelectorAll('.planetary-slot-rate') ?? [])].map(text).join(' | '));
     $('esi-btn').click();
     await sleep(300);
     check('重新打开面板和切换标签不会再次自动同步', window.__esiSyncCalls === 1 && !$('esi-panel').hidden, `syncCalls=${window.__esiSyncCalls}`);

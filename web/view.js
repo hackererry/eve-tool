@@ -1,7 +1,9 @@
 /** 各标签页的渲染。只把计算结果画到页面上，不保存状态；用户的操作通过 actions 回调交给 app.js。 */
 import { clamp, fmtDuration, fmtInt, fmtIsk, fmtPct, fmtQty, fmtSigned, fmtUnit, fmtVol, h } from './format.js';
 import { CLASS_LABELS, PI_P0_PLANETS, REFINE_FAMILIES, allocateByShare, mineralBuyRatio, volumeLimits } from './rules.js';
-import { planetaryPlanNodes } from './planetary-view.js';
+import { planetaryAdviceNodes, planetaryForecastNodes, planetaryPlanNodes } from './planetary-view.js';
+import { forecastPlanetary } from './planetary-forecast.js';
+import { advisePlanetaryPlan } from './planetary-advice.js';
 import { groupIntermediates } from './intermediates.js';
 import { sourceCandidates } from './refine.js';
 
@@ -523,7 +525,8 @@ const PI_TIER_ORDER = ['pi4', 'pi3', 'pi2', 'pi1'];
  *  - 成品配方直接使用的行星材料（按 P4→P3→P2→P1 层级分组，标出用于哪些成品）；
  *  - 自产行星产物按层级的数量、周期与成本；
  *  - 所需行星原料（P0）总需求；
- *  - 角色行星规划：按角色记录每颗星球在哪、造什么（不算产量和设施数）。
+ *  - 按当前规划估算生产时间：每种自产产物由规划里的哪些星球生产、要多久（见 planetary-forecast.js）；
+ *  - 角色行星规划：按角色记录每颗星球在哪、造什么。
  * 计算数据来自 engine.js 的 summarizePlanetary()。
  */
 export function renderPlanetary(container, result, state = {}, actions = {}) {
@@ -635,18 +638,65 @@ export function renderPlanetary(container, result, state = {}, actions = {}) {
 
   const globalCharacters = state.characters ?? [];
   const selectedIds = new Set(Array.isArray(state.planetaryPlan?.selectedIds) ? state.planetaryPlan.selectedIds : globalCharacters.map((char) => char.id));
+  const planCharacters = globalCharacters.filter((char) => selectedIds.has(char.id));
+  const availableCharacters = globalCharacters.filter((char) => !selectedIds.has(char.id));
+  // 按规划估算生产时间：需求和规划对起来；有已安排的星球却不在规划里的角色不参与，提示可以全部加入
+  const { forecast, advice } = planetaryForecast(result, state, planCharacters);
+  sections.push(
+    ...planetaryForecastNodes(forecast, {
+      uncounted: availableCharacters.filter((char) => (state.planetaryPlan?.characters?.[char.id]?.slots ?? []).some((slot) => slot?.planetId)),
+      actions,
+    }),
+    // 合理安排和当前规划的差异、调整建议
+    ...planetaryAdviceNodes(advice, forecast),
+  );
   sections.push(
     ...planetaryPlanNodes({
-      characters: globalCharacters.filter((char) => selectedIds.has(char.id)),
-      availableCharacters: globalCharacters.filter((char) => !selectedIds.has(char.id)),
+      characters: planCharacters,
+      availableCharacters,
       plan: state.planetaryPlan,
       catalog: state.planetaryCatalog ?? null,
       planetsBySystem: state.planetsBySystem,
       actions,
+      forecast,
     }),
   );
 
   setContent(container, ...sections);
+}
+
+let forecastCache = null;
+/**
+ * 按规划估算生产时间，并给出合理安排和当前规划的差异，带缓存：两者都要跑模拟，需求量大时要上百毫秒；
+ * 方案、规划、角色名单、已取到的行星都没变时直接复用，折叠卡片这类只影响显示的重绘不用重算。
+ * 结果里的时间是从现在起的秒数，换算成日期在渲染时做。
+ */
+function planetaryForecast(result, state, characters) {
+  const planetsKey = [...(state.planetsBySystem ?? [])].map(([id, info]) => `${id}:${info?.status}:${info?.planets?.length ?? 0}`).join('|');
+  const neighborsKey = [...(state.neighborsBySystem ?? [])].map(([id, info]) => `${id}:${info?.status}:${(info?.systems ?? []).map((s) => s.id).join(',')}`).join('|');
+  const cache = forecastCache;
+  if (cache && cache.result === result && cache.plan === state.planetaryPlan && cache.characters === state.characters && cache.planetsKey === planetsKey && cache.neighborsKey === neighborsKey) return cache.value;
+  const value = forecastPlanetary({
+    roots: (result.products ?? []).map((product) => product.root),
+    nodes: state.nodes,
+    plan: state.planetaryPlan,
+    characters,
+    planetsBySystem: state.planetsBySystem,
+    catalog: state.planetaryCatalog ?? null,
+  });
+  const bundle = {
+    forecast: value,
+    advice: advisePlanetaryPlan({
+      forecast: value,
+      plan: state.planetaryPlan,
+      characters,
+      planetsBySystem: state.planetsBySystem,
+      neighborsBySystem: state.neighborsBySystem,
+      catalog: state.planetaryCatalog ?? null,
+    }),
+  };
+  forecastCache = { result, plan: state.planetaryPlan, characters: state.characters, planetsKey, neighborsKey, value: bundle };
+  return bundle;
 }
 
 // ---- 提炼方案 ---------------------------------------------------------------------

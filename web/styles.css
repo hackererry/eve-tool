@@ -827,6 +827,35 @@ tfoot td { font-weight: 600; border-top: 1px solid var(--baseline); border-botto
 .planetary-slot-head .planetary-readonly { min-height: 30px; color: var(--ink); }
 /* 只读行的「层级 · 产物」占后两列，星球占第一列 */
 .planetary-colony-product { grid-column: 2 / -1; color: var(--ink); }
+/* 槽位备注里的估算产量和需求各占一行 */
+.planetary-slot-rate { flex: 1 1 100%; }
+
+/* 按当前规划估算生产时间：结论行、明细表、提示 */
+.planetary-forecast-result { margin: 0 4px 12px; font-size: 14px; line-height: 1.7; }
+.planetary-forecast-result strong { font-size: 17px; font-weight: 600; }
+.planetary-forecast-after { margin-left: 6px; }
+.planetary-forecast-result.is-blocked strong { color: var(--warning); }
+.planetary-forecast-group { margin-top: 4px; }
+.planetary-forecast-group td.num { white-space: nowrap; }
+.planetary-tier-tag { margin-left: 6px; font-size: 11px; color: var(--ink-2); border: 1px solid var(--border); border-radius: 999px; padding: 0 6px; white-space: nowrap; }
+.planetary-forecast-planets summary { cursor: pointer; white-space: nowrap; }
+.planetary-forecast-planets ul { margin: 4px 0 0; padding-left: 16px; font-size: 12px; color: var(--ink-2); }
+.planetary-forecast-planets li { margin: 2px 0; white-space: nowrap; }
+.planetary-forecast-done { white-space: nowrap; }
+.planetary-forecast-done .muted { display: block; font-size: 11px; }
+.planetary-forecast-note-cell { min-width: 160px; font-size: 12px; color: var(--ink-2); }
+.planetary-forecast-notes { display: grid; gap: 6px; margin: 0 4px 16px; }
+.planetary-forecast-notes .hint { margin: 0; }
+.planetary-forecast-list { margin-top: 2px; }
+.planetary-forecast-list summary { cursor: pointer; color: var(--ink); }
+.planetary-forecast-list-items { margin-top: 2px; padding-left: 12px; overflow-wrap: anywhere; }
+.planetary-forecast-uncounted { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; }
+
+/* 合理安排与当前规划的差异：调整建议列表、折叠的对照表 */
+.planetary-advice-group { margin-top: 4px; }
+.planetary-advice-suggestions { display: grid; gap: 4px; margin: 10px 4px 0; padding-left: 20px; font-size: 13px; line-height: 1.5; }
+.planetary-advice-tables { margin: 0 4px 16px; }
+.planetary-advice-tables h3 { margin: 12px 0 4px; font-size: 12px; font-weight: 400; }
 
 /* ESI 角色与库存 */
 .esi-panel { display: grid; gap: 8px; }

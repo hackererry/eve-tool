@@ -100,7 +100,24 @@ test('手动同步：刷新过期令牌、分页合并资产、推导殖民地�
       { planet_id: 40000001, solar_system_id: systems[0], upgrade_level: 4, num_pins: 2, last_update: '2027-01-01T00:00:00Z' },
       { planet_id: 40000002, solar_system_id: systems[1], upgrade_level: 3, num_pins: 1, last_update: '2027-01-01T00:00:00Z' },
     ]);
-    if (url.includes('/characters/90000001/planets/40000001/')) return response({ pins: [{ schematic_id: 75 }, { schematic_id: 75 }, { extractor_product_type_id: 2267 }] });
+    // 殖民地引脚：工厂带 schematic_id；采集器上安装的程序在 extractor_detail 里（周期按分钟给，换算成秒）
+    if (url.includes('/characters/90000001/planets/40000001/')) {
+      return response({
+        pins: [
+          { pin_id: 1, type_id: 2481, schematic_id: 75 },
+          { pin_id: 2, type_id: 2481, schematic_id: 75 },
+          { pin_id: 3, type_id: 2480, schematic_id: 127 },
+          {
+            pin_id: 4,
+            type_id: 2253,
+            installed_time: '2027-01-01T00:00:00Z',
+            expiry_time: '2027-01-02T00:00:00Z',
+            extractor_detail: { product_type_id: 2270, qty_per_cycle: 1234, cycle_time: 15, head_radius: 1.5, heads: [{ head_id: 1 }, { head_id: 2 }, { head_id: 3 }] },
+          },
+        ],
+      });
+    }
+    // 旧字段写法：只给了采集产物，没有采集程序
     if (url.includes('/characters/90000001/planets/40000002/')) return response({ pins: [{ extractor_product_type_id: 2267 }] });
     throw new Error(`未模拟 ${url}`);
   };
@@ -134,9 +151,19 @@ test('手动同步：刷新过期令牌、分页合并资产、推导殖民地�
   assert.equal(colonies[0].solarSystemId, systems[0]);
   assert.equal(colonies[0].selectedProductId, 44);
   assert.equal(colonies[0].selectedTier, 'pi2');
-  assert.deepEqual(colonies[0].extractedProducts.map((p) => p.id), [2267]);
+  assert.deepEqual(colonies[0].extractedProducts.map((p) => p.id), [2270]);
+  // 游戏里每种产物的工厂数量（按配方数引脚），以及采集器上的采集程序：估产量用
+  assert.deepEqual(colonies[0].factories, [
+    { id: 44, tier: 'pi2', count: 2 },
+    { id: 2399, tier: 'pi1', count: 1 },
+  ]);
+  assert.deepEqual(colonies[0].extractors, [
+    { id: 2270, zh: '贵金属', en: 'Noble Metals', heads: 3, qtyPerCycle: 1234, cycleTimeSec: 900, installedTime: '2027-01-01T00:00:00Z', expiryTime: '2027-01-02T00:00:00Z' },
+  ]);
   assert.equal(colonies[1].selectedProductId, null);
   assert.deepEqual(colonies[1].extractedProducts.map((p) => p.id), [2267]);
+  assert.deepEqual(colonies[1].factories, []);
+  assert.deepEqual(colonies[1].extractors, []);
   // 行星规划里只读显示用的“主产物”（取游戏内产物里层级最高的）要和服务端选的一致
   for (const colony of colonies) {
     assert.deepEqual(colonyMainProduct(colony), colony.selectedProductId ? { id: colony.selectedProductId, tier: colony.selectedTier } : null);

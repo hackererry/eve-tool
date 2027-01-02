@@ -337,6 +337,16 @@ export function createHandler({ sde, market, planets = null, esi = null, hot = n
       const systemId = intParam(url.searchParams.get('system'), 'system');
       if (!sde.systemById.has(systemId)) throw new HttpError(404, '未知星系');
       sendJson(res, 200, { systemId, ...(await planets.systemPlanets(systemId)) });
+    } else if (routeKey === 'GET /api/system-neighbors') {
+      if (!planets) throw new HttpError(503, '行星数据服务未启用');
+      const systemId = intParam(url.searchParams.get('system'), 'system');
+      if (!sde.systemById.has(systemId)) throw new HttpError(404, '未知星系');
+      const result = await planets.systemNeighbors(systemId);
+      const systems = result.neighbors.map((id) => {
+        const entry = sde.systemById.get(id);
+        return { id, en: entry?.[1] ?? `#${id}`, zh: entry?.[2] ?? '', security: entry?.[3] ?? null };
+      });
+      sendJson(res, 200, { systemId, systems, source: result.source });
     } else if (routeKey === 'GET /api/low-index') {
       // 某项活动的成本指数最低的星系（默认只看高安），方便挑一个安装任务便宜的地方
       const activity = url.searchParams.get('activity') ?? 'manufacturing';

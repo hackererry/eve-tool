@@ -72,6 +72,8 @@ const state = {
   planetaryCatalog: null,
   /** 已取到的星系行星：星系 id -> { status, planets, error } */
   planetsBySystem: new Map(),
+  /** 已取到的相邻星系（星门直达）：星系 id -> { status, systems, error } */
+  neighborsBySystem: new Map(),
   /** ESI 已关联角色的本地快照与授权状态（只读；手动同步才更新） */
   esi: { open: false, status: null, snapshots: new Map(), loaded: false, loading: false, error: null, syncing: false, linkedOpen: true, manualOpen: true, groupOpen: {}, ownedDetailId: null },
   inventoryOnlyMissing: true,
@@ -763,6 +765,35 @@ function loadSystemPlanets(system, { force = false } = {}) {
   return request;
 }
 
+const neighborRequests = new Map();
+/** 取某星系的相邻星系（服务端优先读缓存），并把相邻星系的行星也取回来（用于新殖民地选址）。 */
+function loadSystemNeighbors(systemId) {
+  const id = Number(systemId);
+  if (!Number.isSafeInteger(id) || id <= 0) return Promise.resolve([]);
+  const existing = state.neighborsBySystem.get(id);
+  if (existing?.status === 'ready') return Promise.resolve(existing.systems);
+  if (neighborRequests.has(id)) return neighborRequests.get(id);
+  state.neighborsBySystem.set(id, { status: 'loading' });
+  const request = api(`/api/system-neighbors?system=${encodeURIComponent(id)}`)
+    .then((data) => {
+      const systems = Array.isArray(data.systems) ? data.systems : [];
+      state.neighborsBySystem.set(id, { status: 'ready', systems });
+      for (const system of systems) void loadSystemPlanets(system);
+      if (state.tab === 'planetary') renderPane();
+      return systems;
+    })
+    .catch((err) => {
+      state.neighborsBySystem.set(id, { status: 'error', systems: [], error: err.message });
+      if (state.tab === 'planetary') renderPane();
+      return [];
+    })
+    .finally(() => {
+      neighborRequests.delete(id);
+    });
+  neighborRequests.set(id, request);
+  return request;
+}
+
 /** 修改某角色的规划记录并保存。mutate 收到一份可修改的副本，返回新记录。 */
 function updatePlanetaryRecord(charId, mutate) {
   const current = planForCharacter(state.planetaryPlan, charId);
@@ -784,6 +815,16 @@ function addPlanetaryGlobalCharacter(characterId) {
   const ids = Array.isArray(state.planetaryPlan.selectedIds) ? state.planetaryPlan.selectedIds : state.characters.map((char) => char.id);
   if (ids.includes(characterId) || !state.characters.some((char) => char.id === characterId)) return;
   state.planetaryPlan = { ...state.planetaryPlan, selectedIds: [...ids, characterId] };
+  savePlanetaryPlan();
+  renderPane();
+}
+
+/** 把多个全局角色加入行星规划（估算区的“全部加入行星规划”）：只加名单里有、还没加入的。 */
+function addPlanetaryCharacters(characterIds) {
+  const ids = Array.isArray(state.planetaryPlan.selectedIds) ? state.planetaryPlan.selectedIds : state.characters.map((char) => char.id);
+  const adding = (Array.isArray(characterIds) ? characterIds : []).filter((id) => !ids.includes(id) && state.characters.some((char) => char.id === id));
+  if (!adding.length) return;
+  state.planetaryPlan = { ...state.planetaryPlan, selectedIds: [...ids, ...adding] };
   savePlanetaryPlan();
   renderPane();
 }
@@ -1142,18 +1183,30 @@ async function syncEsi(characterIds = null) {
 }
 
 const scheduledPlanetSystems = new Set();
-/** 行星规划里有星系但还没取行星列表时，按星系补取（服务端先查缓存）。 */
+const scheduledNeighborSystems = new Set();
+/** 行星规划里有星系但还没取行星/相邻星系列表时，按星系补取（服务端先查缓存）。 */
 function ensurePlanetSystemsForPlan() {
+  const planSystems = new Map();
   for (const record of Object.values(state.planetaryPlan.characters ?? {})) {
     for (const slot of record.slots ?? []) {
       const system = slot.system;
-      if (!system || state.planetsBySystem.has(system.id) || scheduledPlanetSystems.has(system.id)) continue;
+      if (!system?.id) continue;
+      planSystems.set(system.id, system);
+      if (state.planetsBySystem.has(system.id) || scheduledPlanetSystems.has(system.id)) continue;
       scheduledPlanetSystems.add(system.id);
       queueMicrotask(() => {
         scheduledPlanetSystems.delete(system.id);
         void loadSystemPlanets(system);
       });
     }
+  }
+  for (const id of planSystems.keys()) {
+    if (state.neighborsBySystem.has(id) || scheduledNeighborSystems.has(id)) continue;
+    scheduledNeighborSystems.add(id);
+    queueMicrotask(() => {
+      scheduledNeighborSystems.delete(id);
+      void loadSystemNeighbors(id);
+    });
   }
 }
 
@@ -1193,6 +1246,8 @@ function renderPane() {
       },
       searchSystems: (query) => api(`/api/systems?q=${encodeURIComponent(query)}`),
       addGlobalCharacter: addPlanetaryGlobalCharacter,
+      // 估算区提示“有已安排星球的角色不在规划里”时，一键把它们全部加入
+      addCharacters: addPlanetaryCharacters,
       removeCharacter: removePlanetaryCharacter,
       setLevel: (charId, level) => {
         updatePlanetaryRecord(charId, (record) => {

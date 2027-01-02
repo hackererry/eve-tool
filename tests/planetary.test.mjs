@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import { PlanetService } from '../src/planets.mjs';
 import { normalizeWorkspaceState } from '../src/workspace.mjs';
 import {
+  colonyFactories,
   colonyMainProduct,
   isCharacterCollapsed,
   isInGameColonySlot,
@@ -188,7 +189,15 @@ test('同步真实殖民地：殖民地占前几个槽位，其余位置保留�
     planetId: 4001,
     tier: 'pi2',
     productId: 10,
-    colony: { upgradeLevel: 4, lastUpdate: '2027-01-01T00:00:00Z', products: [{ id: 1, tier: 'pi1' }, { id: 10, tier: 'pi2' }], extractedProducts: [{ id: 2268, zh: '水基液体', en: 'Aqueous Liquids' }] },
+    // 旧快照没有设施明细和采集程序：这两项为 null
+    colony: {
+      upgradeLevel: 4,
+      lastUpdate: '2027-01-01T00:00:00Z',
+      products: [{ id: 1, tier: 'pi1' }, { id: 10, tier: 'pi2' }],
+      extractedProducts: [{ id: 2268, zh: '水基液体', en: 'Aqueous Liquids' }],
+      factories: null,
+      extractors: null,
+    },
   });
   // 游戏内没有生产设施的殖民地：层级按 P1、产物为空
   assert.deepEqual([slots[1].planetId, slots[1].tier, slots[1].productId, slots[1].colony.upgradeLevel], [5001, 'pi1', null, 0]);
@@ -197,6 +206,28 @@ test('同步真实殖民地：殖民地占前几个槽位，其余位置保留�
   // 游戏里的殖民地全部放弃后：手动安排全部保留（包括之前被殖民地取代的那颗星球）；之前的记录为空时都是空槽位
   assert.deepEqual(slotsFromColonies([], previous).slice(0, 4), [previous[1], ...planned]);
   assert.deepEqual(slotsFromColonies([colony()])[1], { system: null, planetId: null, tier: 'pi1', productId: null, colony: null });
+});
+
+test('殖民地设施与采集程序：规范化时清洗并保留，同步时写进槽位；旧快照按每种产物 1 座工厂估', () => {
+  const extractor = { id: 2268, zh: '水基液体', en: 'Aqueous Liquids', heads: 6, qtyPerCycle: 1500, cycleTimeSec: 900, installedTime: '2027-01-01T00:00:00Z', expiryTime: '2027-01-02T00:00:00Z' };
+  const [slot] = slotsFromColonies([colony({
+    factories: [{ id: 1, tier: 'pi1', count: 3 }, { id: 'x', tier: 'pi1', count: 1 }, { id: 10, tier: 'bad', count: 2 }, { id: 10, tier: 'pi2', count: 0 }],
+    extractors: [extractor, { id: 'bad' }],
+  })]);
+  assert.deepEqual(slot.colony.factories, [{ id: 1, tier: 'pi1', count: 3 }]);
+  assert.deepEqual(slot.colony.extractors, [extractor]);
+  // 保存再读回也不丢
+  const restored = normalizePlanetaryPlan({ characters: { c1: { level: 2, slots: [slot] } } }).characters.c1.slots[0];
+  assert.deepEqual(restored.colony.factories, [{ id: 1, tier: 'pi1', count: 3 }]);
+  assert.deepEqual(restored.colony.extractors, [extractor]);
+  // 工厂数：有明细用明细；旧快照（null）和没有工厂的明细都按产物列表每种 1 座，并标成估算
+  assert.deepEqual(colonyFactories(slot.colony), [{ id: 1, tier: 'pi1', count: 3, assumed: false }]);
+  const legacy = slotsFromColonies([colony()])[0].colony;
+  assert.equal(legacy.factories, null);
+  assert.deepEqual(colonyFactories(legacy), [{ id: 1, tier: 'pi1', count: 1, assumed: true }]);
+  assert.deepEqual(colonyFactories({ factories: [], products: [{ id: 10, tier: 'pi2' }] }), [{ id: 10, tier: 'pi2', count: 1, assumed: true }]);
+  assert.deepEqual(colonyFactories({ factories: [{ id: 1, tier: 'pi1', count: 0 }], products: [{ id: 1, tier: 'pi1' }] }), [{ id: 1, tier: 'pi1', count: 1, assumed: true }]);
+  assert.deepEqual(colonyFactories(null), []);
 });
 
 test('槽位校正不动游戏内已安排的殖民地：产物与行星类型不符、星球不在行星列表里都保留同步结果，手动槽位照常校正', () => {
@@ -267,6 +298,37 @@ test('星系行星：逐个取行星详情并缓存；有缓存不请求 ESI；�
     const third = await service.systemPlanets(30000142);
     assert.equal(third.source, 'esi');
     assert.equal(calls, 4);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('相邻星系：通过星门取相邻星系并缓存；第二次直接读缓存，不请求 ESI', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'planets-'));
+  try {
+    let calls = 0;
+    const gates = { 5001: 2, 5002: 3, 5003: 1 }; // 5003 通向本星系，要去掉
+    const fetchImpl = async (url) => {
+      calls++;
+      if (url.includes('/universe/systems/1/')) return { ok: true, status: 200, json: async () => ({ stargates: [5001, 5002, 5003] }) };
+      const gateId = Number(url.match(/stargates\/(\d+)\//)[1]);
+      return { ok: true, status: 200, json: async () => ({ destination: { system_id: gates[gateId] } }) };
+    };
+    const service = new PlanetService({ cacheDir: dir, fetchImpl });
+    const first = await service.systemNeighbors(1);
+    assert.deepEqual(first, { neighbors: [2, 3], source: 'esi' });
+    assert.equal(calls, 4);
+    assert.deepEqual(JSON.parse(readFileSync(join(dir, 'system-neighbors-1.json'), 'utf8')), { systemId: 1, neighbors: [2, 3] });
+    assert.ok(readFileSync(join(dir, 'stargate-5001.json'), 'utf8'));
+
+    const offline = new PlanetService({ cacheDir: dir, fetchImpl: async () => { throw new Error('不应调用'); } });
+    assert.deepEqual(await offline.systemNeighbors(1), { neighbors: [2, 3], source: 'cache' });
+
+    // 相邻列表缓存损坏：重新取星系信息，星门去向用已有缓存，不重复请求星门
+    writeFileSync(join(dir, 'system-neighbors-1.json'), JSON.stringify({ systemId: 1, neighbors: ['x'] }));
+    const third = await service.systemNeighbors(1);
+    assert.equal(third.source, 'esi');
+    assert.equal(calls, 5);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

@@ -25,6 +25,16 @@ function validPlanetCache(data, planetId, systemId) {
   return !!data && data.id === planetId && data.systemId === systemId && typeof data.name === 'string' && data.name && positiveId(data.typeId);
 }
 
+/** 相邻星系缓存：属于该星系的完整相邻星系列表（可以为空）。 */
+function validNeighborCache(data, systemId) {
+  return !!data && data.systemId === systemId && Array.isArray(data.neighbors) && data.neighbors.every(positiveId);
+}
+
+/** 星门缓存：只知道它通向哪个星系。 */
+function validStargateCache(data, gateId) {
+  return !!data && data.id === gateId && positiveId(data.destinationSystemId);
+}
+
 export class PlanetService {
   constructor({ cacheDir, fetchImpl = fetch } = {}) {
     this.cacheDir = cacheDir;
@@ -98,6 +108,35 @@ export class PlanetService {
     const planets = details.map((p) => ({ id: p.id, name: p.name, typeId: p.typeId }));
     this.writeCache(cacheName, { systemId: id, planets });
     return { planets: planets.map(withTypeName), source: 'esi' };
+  }
+
+  /** 单个星门通向的星系：先查星门缓存，没有再请求 ESI 并落盘。 */
+  async stargateDestination(gateId) {
+    const cacheName = `stargate-${gateId}.json`;
+    const cached = this.readCache(cacheName, (data) => validStargateCache(data, gateId));
+    if (cached) return cached.destinationSystemId;
+    const data = await this.fetchJson(`${ESI}/universe/stargates/${gateId}/`, '星门信息');
+    const destinationSystemId = Number(data?.destination?.system_id);
+    if (!positiveId(destinationSystemId)) throw new Error(`读取星门信息失败：星门 ${gateId} 的数据不完整`);
+    this.writeCache(cacheName, { id: gateId, destinationSystemId });
+    return destinationSystemId;
+  }
+
+  /** 某星系通过星门直接相连的相邻星系；有系统缓存直接用，没有再请求 ESI 并落盘。 */
+  async systemNeighbors(systemId) {
+    const id = Number(systemId);
+    if (!positiveId(id)) throw new Error('星系编号无效');
+    const cacheName = `system-neighbors-${id}.json`;
+    const cached = this.readCache(cacheName, (data) => validNeighborCache(data, id));
+    if (cached) return { neighbors: cached.neighbors, source: 'cache' };
+
+    const info = await this.fetchJson(`${ESI}/universe/systems/${id}/`, '星系信息');
+    if (info?.stargates != null && !Array.isArray(info.stargates)) throw new Error('读取星系信息失败：ESI 返回格式不正确');
+    const gateIds = (info?.stargates ?? []).map(Number).filter(positiveId);
+    const destinations = await Promise.all(gateIds.map((gateId) => this.stargateDestination(gateId)));
+    const neighbors = [...new Set(destinations)].filter((n) => n !== id).sort((a, b) => a - b);
+    this.writeCache(cacheName, { systemId: id, neighbors });
+    return { neighbors, source: 'esi' };
   }
 }
 

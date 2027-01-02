@@ -89,6 +89,10 @@
       const planets = mock.planetsBySystem?.[systemId];
       return planets ? answer(200, { systemId, planets, source: 'cache' }) : answer(404, { error: '未知星系' });
     }
+    if (route === 'GET /api/system-neighbors') {
+      const systemId = Number(url.searchParams.get('system'));
+      return answer(200, { systemId, systems: mock.systemNeighbors?.[systemId] ?? [], source: 'mock' });
+    }
     if (route === 'GET /api/cost-index') {
       const entry = mock.indices[url.searchParams.get('system')] ?? {};
       return answer(200, {
